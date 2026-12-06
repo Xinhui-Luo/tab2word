@@ -24,6 +24,15 @@ python3 scripts/tab2word.py --file table.tex --journal ieee-tro -o tro_table.doc
 python3 scripts/tab2word.py --file table.csv --append paper.docx
 ```
 
+## Research Skill Suite
+
+| Repository | Purpose | Status |
+| :--- | :--- | :--- |
+| [research-lets-go](https://github.com/Xinhui-Luo/research-lets-go) | Literature discovery, attribution-audited deep reading, and Obsidian research vault | ✅ Open Source |
+| [eq2word](https://github.com/Xinhui-Luo/eq2word) | Paper equations (screenshots / text / PDF) → native Word OMML | ✅ Open Source |
+| [journal-presets](https://github.com/Xinhui-Luo/journal-presets) | Machine-readable formatting presets for 27 Control/Robotics/Aerospace journals | ✅ Open Source |
+| **tab2word** (this repo) | Zero-dependency academic three-line table converter for Word/WPS (`.docx`) | ✅ Open Source |
+
 ## License
 
 [MIT](./LICENSE)
