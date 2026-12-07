@@ -10,9 +10,16 @@ import shutil
 import sys
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from tab2word import find_journal_presets_repo  # noqa: E402
+from tab2word import BUILTIN_JOURNAL_PRESETS, find_journal_presets_repo  # noqa: E402
 
 
 def main() -> int:
@@ -31,8 +38,10 @@ def main() -> int:
         "docx_engine": "stdlib-ooxml (zero external dependencies)",
         "supported_formats": ["docx", "html", "latex"],
         "clipboard_available": has_clip,
-        "journal_presets_repo": str(jp_repo) if jp_repo else "built-in fallback (5 core presets)",
-        "pdf_crop_pymupdf": importlib.util.find_spec("fitz") is not None or importlib.util.find_spec("pymupdf") is not None,
+        "journal_presets_repo": str(jp_repo)
+        if jp_repo
+        else f"built-in fallback ({len(BUILTIN_JOURNAL_PRESETS)} core presets)",
+        "pdf_crop_pymupdf": importlib.util.find_spec("fitz") is not None,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

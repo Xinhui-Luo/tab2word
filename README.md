@@ -47,7 +47,17 @@ python3 scripts/extract_paper_tab.py paper.tex --tab "1, 3-4"
 
 ## 作为 AI Agent Skill 使用
 
-把本仓库克隆或软链到你的 Agent Skills 目录（Claude Code / Codex / Antigravity / Kimi Code / DeepSeek Harness 等），直接说：
+把本仓库（以及可选的 [journal-presets](https://github.com/Xinhui-Luo/journal-presets)）克隆或软链到你的 Agent Skills 目录（如 `~/.claude/skills/`、`~/.codex/skills/`、`~/.gemini/config/skills/`、`~/.mirasim/skills/` 或 `~/.agents/skills/`）：
+
+```bash
+git clone https://github.com/Xinhui-Luo/tab2word.git ~/.claude/skills/tab2word
+git clone https://github.com/Xinhui-Luo/journal-presets.git ~/.claude/skills/journal-presets
+
+# 若 journal-presets 位于自定义路径，也可通过环境变量指定：
+export JOURNAL_PRESETS_DIR=/path/to/journal-presets
+```
+
+安装后直接说：
 
 - 「把这张论文截图里的 Table 2 转成 Word 三线表」
 - 「把这份实验 CSV 按 `IEEE T-RO` 规范做成三线表，自动标粗每列最优值、下划线次优值」

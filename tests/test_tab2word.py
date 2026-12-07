@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 import zipfile
 from pathlib import Path
@@ -731,6 +734,480 @@ M2 & 93.0 & 92.5 \\
         self.assertIsNotNone(va)
         assert va is not None
         self.assertEqual(va.get(tab2word._w("val")), "superscript")
+
+    def test_journal_page_geometry_margins_font_scaling_and_gridcol_sum(self) -> None:
+        payload = {
+            "caption": "Table 1 Performance Comparison",
+            "headers": ["Method", "RMSE", "Time"],
+            "rows": [["PID", "0.45", "1.2"], ["Ours", "0.14", "3.1"]],
+            "notes": ["Note: Averaged over 20 trials."],
+        }
+        model = tab2word.parse_json_table(json.dumps(payload))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. ieee-tro: Letter (12240x15840), width=181.8mm fits inside dynamic margins; note<=8pt, caption<=9pt
+            cfg_tro = tab2word.apply_journal_preset(
+                tab2word.TableStyleConfig(), tab2word.load_journal_preset("ieee-tro"), span="double"
+            )
+            self.assertEqual(cfg_tro.paper_size.lower(), "letter")
+            self.assertEqual(cfg_tro.font_size_pt, 8.0)
+            self.assertLessEqual(cfg_tro.note_size_pt, 8.0)
+            self.assertLessEqual(cfg_tro.caption_size_pt, 9.0)
+
+            out_tro = Path(tmp) / "tro.docx"
+            tab2word.write_new_docx(tab2word.build_table_elements(model, cfg_tro), out_tro, cfg=cfg_tro)
+            with zipfile.ZipFile(out_tro, "r") as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+
+            pg_sz = root.find(f".//{tab2word._w('pgSz')}")
+            pg_mar = root.find(f".//{tab2word._w('pgMar')}")
+            tbl_w_el = root.find(f".//{tab2word._w('tblW')}")
+            assert pg_sz is not None and pg_mar is not None and tbl_w_el is not None
+            pg_w = int(pg_sz.get(tab2word._w("w")) or "0")
+            pg_h = int(pg_sz.get(tab2word._w("h")) or "0")
+            mar_l = int(pg_mar.get(tab2word._w("left")) or "0")
+            mar_r = int(pg_mar.get(tab2word._w("right")) or "0")
+            tbl_w = int(tbl_w_el.get(tab2word._w("w")) or "0")
+            self.assertEqual((pg_w, pg_h), (12240, 15840))
+            self.assertGreaterEqual(pg_w - mar_l - mar_r, tbl_w)
+            self.assertGreaterEqual(mar_l, 567)
+
+            # gridCol widths MUST sum exactly to tblW (10307 % 3 == 2!)
+            grid_cols = [int(gc.get(tab2word._w("w")) or "0") for gc in root.findall(f".//{tab2word._w('gridCol')}")]
+            self.assertEqual(sum(grid_cols), tbl_w)
+
+            # Verify note paragraph font size in XML <= 8pt (16 half-pt)
+            body = root.find(tab2word._w("body"))
+            assert body is not None
+            note_ps = [p for p in body.findall(tab2word._w("p")) if "Averaged" in "".join(t.text or "" for t in p.findall(f".//{tab2word._w('t')}"))]
+            self.assertEqual(len(note_ps), 1)
+            note_sz = int(note_ps[0].find(f".//{tab2word._w('sz')}").get(tab2word._w("val")))  # type: ignore[union-attr, arg-type]
+            self.assertLessEqual(note_sz, 16)
+
+            # 2. hkxb-cn: A4 (11906x16838), width=170mm fits inside dynamic margins
+            cfg_hk = tab2word.apply_journal_preset(
+                tab2word.TableStyleConfig(), tab2word.load_journal_preset("hkxb-cn"), span="double"
+            )
+            self.assertEqual(cfg_hk.paper_size.lower(), "a4")
+            self.assertLessEqual(cfg_hk.note_size_pt, 9.0)
+            self.assertLessEqual(cfg_hk.caption_size_pt, 9.0)
+
+            out_hk = Path(tmp) / "hkxb.docx"
+            tab2word.write_new_docx(tab2word.build_table_elements(model, cfg_hk), out_hk, cfg=cfg_hk)
+            with zipfile.ZipFile(out_hk, "r") as zf:
+                root_hk = ET.fromstring(zf.read("word/document.xml"))
+            pg_sz_hk = root_hk.find(f".//{tab2word._w('pgSz')}")
+            pg_mar_hk = root_hk.find(f".//{tab2word._w('pgMar')}")
+            tbl_w_hk_el = root_hk.find(f".//{tab2word._w('tblW')}")
+            assert pg_sz_hk is not None and pg_mar_hk is not None and tbl_w_hk_el is not None
+            self.assertEqual(
+                (int(pg_sz_hk.get(tab2word._w("w")) or "0"), int(pg_sz_hk.get(tab2word._w("h")) or "0")),
+                (11906, 16838),
+            )
+            self.assertGreaterEqual(
+                11906
+                - int(pg_mar_hk.get(tab2word._w("left")) or "0")
+                - int(pg_mar_hk.get(tab2word._w("right")) or "0"),
+                int(tbl_w_hk_el.get(tab2word._w("w")) or "0"),
+            )
+
+            # 3. cn-thesis-default (150mm on A4) keeps default 1440 twip margins
+            cfg_th = tab2word.apply_journal_preset(
+                tab2word.TableStyleConfig(), tab2word.load_journal_preset("cn-thesis-default"), span="double"
+            )
+            out_th = Path(tmp) / "thesis.docx"
+            tab2word.write_new_docx(tab2word.build_table_elements(model, cfg_th), out_th, cfg=cfg_th)
+            with zipfile.ZipFile(out_th, "r") as zf:
+                root_th = ET.fromstring(zf.read("word/document.xml"))
+            pg_mar_th = root_th.find(f".//{tab2word._w('pgMar')}")
+            assert pg_mar_th is not None
+            self.assertEqual(pg_mar_th.get(tab2word._w("left")), "1440")
+            self.assertEqual(pg_mar_th.get(tab2word._w("right")), "1440")
+
+    def test_builtin_aliases_discovery_and_cli_error_handling(self) -> None:
+        # Built-in fallback aliases work when no journal-presets repo is found
+        with mock.patch("tab2word.find_journal_presets_repo", return_value=None):
+            expected_aliases = {
+                "JGCD": "aiaa-jgcd",
+                "TRO": "ieee-tro",
+                "TAC": "ieee-tac",
+                "HKXB": "hkxb-cn",
+                "航空学报": "hkxb-cn",
+                "自动化学报": "aas-cn",
+                "thesis": "cn-thesis-default",
+                "cn-thesis": "cn-thesis-default",
+            }
+            for alias, expected_id in expected_aliases.items():
+                self.assertEqual(tab2word.load_journal_preset(alias)["id"], expected_id)
+
+        # JOURNAL_PRESETS_DIR is honored first
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "custom-jp"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "scripts" / "resolve_preset.py").write_text(
+                "def find_preset(q):\n"
+                "    return {'id': 'custom-' + q, 'layout': {'paper_size': 'A4', 'double_column_width_mm': 150.0}, 'table': {}}\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"JOURNAL_PRESETS_DIR": str(fake_repo)}):
+                self.assertEqual(tab2word.find_journal_presets_repo(), fake_repo)
+                self.assertEqual(tab2word.load_journal_preset("demo")["id"], "custom-demo")
+
+            # Clean CLI errors (exit code 1, [ERROR] on stderr, no uncaught traceback)
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = tab2word.main(["--file", str(bad_json), "-o", str(Path(tmp) / "x.docx")])
+            self.assertEqual(rc, 1)
+            self.assertIn("[ERROR]", err_buf.getvalue())
+
+            # Empty table rejected cleanly
+            empty_json = Path(tmp) / "empty.json"
+            empty_json.write_text('{"headers": [], "rows": []}', encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = tab2word.main(["--file", str(empty_json), "-o", str(Path(tmp) / "e.docx")])
+            self.assertEqual(rc, 1)
+            self.assertIn("[ERROR]", err_buf.getvalue())
+
+            # Unknown journal returns exit code 1
+            valid_md = Path(tmp) / "ok.md"
+            valid_md.write_text("| A | B |\n| - | - |\n| 1 | 2 |\n", encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = tab2word.main(["--file", str(valid_md), "--journal", "nonexistent-journal-xyz", "-o", str(Path(tmp) / "j.docx")])
+            self.assertEqual(rc, 1)
+            self.assertIn("[ERROR]", err_buf.getvalue())
+
+            # --format docx --clipboard emits warning on stderr
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with redirect_stderr(err_buf), redirect_stdout(out_buf):
+                rc = tab2word.main(["--file", str(valid_md), "--format", "docx", "--clipboard", "-o", str(Path(tmp) / "w.docx")])
+            self.assertEqual(rc, 0)
+            self.assertIn("[WARN]", err_buf.getvalue())
+
+    def test_markdown_escaped_pipe_single_dash_and_prose_pipe(self) -> None:
+        md = (
+            "Table 1: Bounds for |x| < 1\n"
+            "| Method | Constraint | Value |\n"
+            "| - | :-: | -: |\n"
+            r"| A | \|x\| < 1 | 0.5 |" + "\n"
+            r"| B | a \| b | 0.8 |" + "\n"
+            "Note: |x| < 1 denotes bounded state.\n"
+        )
+        model = tab2word.detect_and_parse(md, input_type="auto")
+        self.assertEqual(model.caption, "Table 1: Bounds for |x| < 1")
+        self.assertEqual(model.alignments, ["left", "center", "right"])
+        self.assertEqual(len(model.headers), 1)
+        self.assertEqual(len(model.rows), 2)
+        self.assertEqual(model.rows[0][1].text, "|x| < 1")
+        self.assertEqual(model.rows[1][1].text, "a | b")
+        self.assertEqual(model.notes, ["Note: |x| < 1 denotes bounded state."])
+
+        # Trailing escaped \| without outer closing pipe MUST NOT be stripped
+        md_no_outer = "Method | Expr\n- | -\nA | x \\|\n"
+        m2 = tab2word.parse_markdown_table(md_no_outer)
+        self.assertEqual(m2.rows[0][1].text, "x |")
+
+    def test_json_null_handling_and_top_level_validation(self) -> None:
+        payload = {
+            "caption": None,
+            "caption_en": None,
+            "headers": ["Method", {"text": None}, "Score"],
+            "rows": [
+                [None, {"text": None, "align": None}, "95.0"],
+            ],
+            "notes": [None, "Valid note"],
+        }
+        model = tab2word.parse_json_table(json.dumps(payload))
+        self.assertEqual(model.caption, "")
+        self.assertEqual(model.caption_en, "")
+        self.assertEqual([c.text for c in model.headers[0]], ["Method", "", "Score"])
+        self.assertEqual([c.text for c in model.rows[0]], ["", "", "95.0"])
+        self.assertEqual(model.notes, ["Valid note"])
+
+        with self.assertRaises(ValueError):
+            tab2word.parse_json_table('["not", "a", "dict"]')
+
+    def test_multiline_cell_breaks_in_docx_and_html(self) -> None:
+        payload = {
+            "headers": ["Method", "Metric"],
+            "rows": [
+                ["Baseline\n(PID)", "**Line 1\nLine 2**"],
+            ],
+        }
+        model = tab2word.parse_json_table(json.dumps(payload))
+        cfg = tab2word.TableStyleConfig()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "multiline.docx"
+            tab2word.write_new_docx(tab2word.build_table_elements(model, cfg), out_file, cfg=cfg)
+            report = tab2word.verify_docx(out_file)
+            self.assertEqual(report["status"], "PASS")
+            self.assertTrue(report["fonts_ok"])
+
+            with zipfile.ZipFile(out_file, "r") as zf:
+                root = ET.fromstring(zf.read("word/document.xml"))
+            brs = root.findall(f".//{tab2word._w('br')}")
+            self.assertEqual(len(brs), 2)
+            for t in root.findall(f".//{tab2word._w('t')}"):
+                self.assertNotIn("\n", t.text or "")
+
+        html_out = tab2word.render_html(model, cfg)
+        self.assertIn("Baseline<br/>(PID)", html_out)
+        self.assertIn("<strong>Line 1<br/>Line 2</strong>", html_out)
+
+    def test_render_latex_rowspan_cmidrule_escaping_and_notes(self) -> None:
+        payload = {
+            "caption": "Table 1: R&D_cost ($50, #1, 100%)",
+            "headers": [
+                [
+                    {"text": "Method", "rowspan": 3},
+                    {"text": "Group_A", "colspan": 4},
+                ],
+                [
+                    {"text": "Sub_1", "colspan": 2},
+                    {"text": "Sub_2", "colspan": 2},
+                ],
+                ["Acc (%)", "R&D", "#Ops", "$Cost"],
+            ],
+            "rows": [
+                [{"text": "M1", "rowspan": 2}, "90.0", "A & B", "__10__", "5"],
+                ["92.0", "C_D", "20", "4"],
+            ],
+            "notes": ["Note: 100% pass & p_val < 0.05 (#1, $5)."],
+        }
+        model = tab2word.parse_json_table(json.dumps(payload))
+        latex = tab2word.render_latex(model)
+
+        self.assertIn(r"\caption{Table 1: R\&D\_cost (\$50, \#1, 100\%)}", latex)
+        self.assertIn(r"\cmidrule(lr){2-5}", latex)
+        self.assertIn(r"\cmidrule(lr){2-3} \cmidrule(lr){4-5}", latex)
+        # Covered rowspan rows MUST have leading empty '&' placeholder
+        self.assertIn(r" & \multicolumn{2}{c}{Sub\_1} & \multicolumn{2}{c}{Sub\_2} \\", latex)
+        self.assertIn(r" & Acc (\%) & R\&D & \#Ops & \$Cost \\", latex)
+        self.assertIn(r" & 92.0 & C\_D & 20 & 4 \\", latex)
+        # Underline must remain \underline{10}, not escaped underscores
+        self.assertIn(r"\underline{10}", latex)
+        # Notes emitted in tablenotes
+        self.assertIn(r"\begin{tablenotes}", latex)
+        self.assertIn(r"\item Note: 100\% pass \& p\_val < 0.05 (\#1, \$5).", latex)
+        self.assertIn(r"\end{tablenotes}", latex)
+
+    def test_render_html_bottom_caption_and_body_rowspan_alignment(self) -> None:
+        payload = {
+            "caption": "表 3 底部表题测试",
+            "caption_en": "Table 3 Bottom caption test",
+            "alignments": ["left", "center", "right"],
+            "headers": ["Group", "Method", "Score"],
+            "rows": [
+                [{"text": "G1", "rowspan": 2}, "M1", "91.0"],
+                ["M2", "95.5"],
+            ],
+        }
+        model = tab2word.parse_json_table(json.dumps(payload))
+        cfg = tab2word.TableStyleConfig(caption_position="bottom")
+        html_out = tab2word.render_html(model, cfg)
+
+        tbl_end = html_out.index("</table>")
+        cap_pos = html_out.index("表 3 底部表题测试")
+        cap_en_pos = html_out.index("Table 3 Bottom caption test")
+        self.assertGreater(cap_pos, tbl_end)
+        self.assertGreater(cap_en_pos, cap_pos)
+        # Row 2's M2 is at visual col 1 (center) and 95.5 is at visual col 2 (right)
+        self.assertRegex(html_out, r'<td style="text-align:center;[^"]*">M2</td>')
+        self.assertRegex(html_out, r'<td style="text-align:right;[^"]*">95\.5</td>')
+
+    def test_verify_docx_append_scoping_all_fonts_and_expanded_leaked_latex(self) -> None:
+        # Existing manuscript prose legitimately mentions LaTeX commands (\textbf, \begin)
+        prose_doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            r"<w:p><w:r><w:t>In LaTeX tutorials we write \textbf{bold} and \begin{equation}.</w:t></w:r></w:p>"
+            "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>"
+            "</w:body></w:document>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            paper = Path(tmp) / "paper.docx"
+            with zipfile.ZipFile(paper, "w") as zf:
+                zf.writestr("[Content_Types].xml", tab2word.CONTENT_TYPES_XML)
+                zf.writestr("_rels/.rels", tab2word.RELS_XML)
+                zf.writestr("word/document.xml", prose_doc_xml.encode("utf-8"))
+
+            md_path = Path(tmp) / "t.md"
+            md_path.write_text("| Method | Score |\n| - | - |\n| Ours | 98.5 |\n", encoding="utf-8")
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = tab2word.main(["--file", str(md_path), "--append", str(paper)])
+            self.assertEqual(rc, 0)
+            report = json.loads(out_buf.getvalue())
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["leaked_latex"], [])
+
+            # Expanded LEAKED_LATEX_RE catches newly added commands inside a table
+            for cmd in (r"\hline", r"\cmidrule", r"\extracolsep", r"\textit", r"\bm", r"\caption"):
+                leak_model = tab2word.parse_json_table(
+                    json.dumps({"headers": ["A", "B"], "rows": [[cmd, "1"]]})
+                )
+                leak_docx = Path(tmp) / "leak.docx"
+                tab2word.write_new_docx(
+                    tab2word.build_table_elements(leak_model, tab2word.TableStyleConfig()), leak_docx
+                )
+                rep = tab2word.verify_docx(leak_docx)
+                self.assertEqual(rep["status"], "FAIL", f"Failed to detect leaked {cmd}")
+                self.assertIn(cmd, rep["leaked_latex"])
+
+            # fonts_ok uses all(...): stripping eastAsia from ONE run must fail fonts_ok
+            good_model = tab2word.parse_json_table(json.dumps({"headers": ["A", "B"], "rows": [["x", "1"]]}))
+            bad_font_docx = Path(tmp) / "bad_font.docx"
+            tab2word.write_new_docx(
+                tab2word.build_table_elements(good_model, tab2word.TableStyleConfig()), bad_font_docx
+            )
+            with zipfile.ZipFile(bad_font_docx, "r") as zin:
+                root = ET.fromstring(zin.read("word/document.xml"))
+            rfonts = root.findall(f".//{tab2word._w('rFonts')}")
+            self.assertGreaterEqual(len(rfonts), 2)
+            del rfonts[-1].attrib[tab2word._w("eastAsia")]
+            with zipfile.ZipFile(bad_font_docx, "w") as zout:
+                zout.writestr("[Content_Types].xml", tab2word.CONTENT_TYPES_XML)
+                zout.writestr("_rels/.rels", tab2word.RELS_XML)
+                zout.writestr("word/document.xml", ET.tostring(root, encoding="utf-8", xml_declaration=True))
+            rep_font = tab2word.verify_docx(bad_font_docx)
+            self.assertFalse(rep_font["fonts_ok"])
+            self.assertEqual(rep_font["status"], "FAIL")
+
+    def test_extract_paper_tab_p1_fixes(self) -> None:
+        # 1. parse_number_spec accepts natural formats and rejects invalid input
+        self.assertEqual(extract_paper_tab.parse_number_spec("Table 2"), [2])
+        self.assertEqual(extract_paper_tab.parse_number_spec("表 1-3"), [1, 2, 3])
+        self.assertEqual(extract_paper_tab.parse_number_spec("1–3"), [1, 2, 3])
+        self.assertEqual(extract_paper_tab.parse_number_spec("1, 3 - 4"), [1, 3, 4])
+        with self.assertRaises(ValueError):
+            extract_paper_tab.parse_number_spec("not-a-number")
+        with self.assertRaises(ValueError):
+            extract_paper_tab.parse_number_spec("5-2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. .md extraction skips ``` and ~~~ fenced code blocks & accepts single-dash separators
+            md_doc = (
+                "# Paper\n\n"
+                "```markdown\n"
+                "| Fake | Table |\n"
+                "| --- | --- |\n"
+                "| 0 | 0 |\n"
+                "```\n\n"
+                "~~~text\n"
+                "| Fake2 | Table2 |\n"
+                "| - | - |\n"
+                "| 1 | 2 |\n"
+                "~~~\n\n"
+                "Note: |x| < 1 is prose, not a table.\n\n"
+                "| Method | Acc |\n"
+                "| - | :-: |\n"
+                "| Ours | 97.5 |\n"
+                "Note: |y| > 0\n"
+            )
+            md_path = Path(tmp) / "paper.md"
+            md_path.write_text(md_doc, encoding="utf-8")
+            md_res = extract_paper_tab.extract_from_md(md_path, [])
+            self.assertEqual(md_res["total_tables_found"], 1)
+            self.assertIn("Ours", md_res["matched"][0]["markdown"])
+            self.assertNotIn("Fake", md_res["matched"][0]["markdown"])
+            self.assertNotIn("|y| > 0", md_res["matched"][0]["markdown"])
+
+            # 3. .tex extraction strips % comments, supports sidewaystable/longtable, \caption[short]{long}, and \input with cycle guard
+            sub_tex = Path(tmp) / "inc_tables.tex"
+            main_tex = Path(tmp) / "main.tex"
+            sub_tex.write_text(
+                r"""
+\input{main}
+\begin{sidewaystable}[ht]
+\caption[Short]{Included \textbf{Sideways} Table}
+\begin{tabular}{lc}\toprule S & 2 \\\bottomrule\end{tabular}
+\end{sidewaystable}
+""",
+                encoding="utf-8",
+            )
+            main_tex.write_text(
+                r"""
+% \begin{table}[ht]
+% \caption{Commented Out Table}
+% \begin{tabular}{lc}\toprule X & 0 \\\bottomrule\end{tabular}
+% \end{table}
+\begin{table}[ht]
+\caption[Short 1]{Real First Table}
+\begin{tabular}{lc}\toprule A & 1 \\\bottomrule\end{tabular}
+\end{table}
+\input{inc_tables}
+\begin{longtable}{lc}
+\caption{Long Third Table} \\
+\toprule L & 3 \\\bottomrule
+\end{longtable}
+""",
+                encoding="utf-8",
+            )
+            tex_res = extract_paper_tab.extract_from_tex(main_tex, [])
+            self.assertEqual(tex_res["total_tables_found"], 3)
+            self.assertEqual(
+                [m["caption"] for m in tex_res["matched"]],
+                ["Real First Table", r"Included \textbf{Sideways} Table", "Long Third Table"],
+            )
+
+            # 4. PDF regex & page scanning: Chinese CJK boundary, chapter-numbered tables, multi-table page, caption priority
+            pages = [
+                "As shown in Table 2, performance improves.\n表1不同算法性能对比\n表1.2仿真参数设置",
+                "Table 1: First on page 2\n...\nTable 2: Second on page 2",
+                "表 1.1 第一章参数\n表 2.1 第二章结果\n表 2-1 控制器增益",
+            ]
+            all_hits = extract_paper_tab.scan_pdf_pages_for_tables(pages, [])
+            hit_map = {(h["table_number"], h["page"]): h["table_label"] for h in all_hits}
+            # Chinese "表1不同算法" -> 1, "表1.2仿真" -> "1.2"
+            self.assertIn((1, 1), hit_map)
+            self.assertIn(("1.2", 1), hit_map)
+            # Both Table 1 and Table 2 on page 2 kept (no premature break), and mid-sentence Table 2 on page 1 dropped!
+            self.assertIn((1, 2), hit_map)
+            self.assertIn((2, 2), hit_map)
+            self.assertNotIn((2, 1), hit_map)
+            # Chapter-numbered tables do NOT collide to 1
+            self.assertIn(("1.1", 3), hit_map)
+            self.assertIn(("2.1", 3), hit_map)
+            self.assertIn(("2-1", 3), hit_map)
+
+            # Filtering target=[1] must NOT falsely pull in 表 1.1 or 表 2.1
+            only_one = extract_paper_tab.scan_pdf_pages_for_tables(pages, [1])
+            self.assertTrue(all(h["table_number"] == 1 for h in only_one))
+
+            # Mock fitz: verify context manager closed AND no empty temp dir created when matched == []
+            closed = {"flag": False}
+
+            class FakePage:
+                def __init__(self, txt: str) -> None:
+                    self._txt = txt
+
+                def get_text(self, mode: str) -> str:
+                    return self._txt
+
+            class FakeDoc:
+                def __enter__(self) -> "FakeDoc":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    closed["flag"] = True
+
+                def __iter__(self):
+                    return iter([FakePage("No tables on this page.")])
+
+            fake_fitz = mock.MagicMock()
+            fake_fitz.open.return_value = FakeDoc()
+            out_dir = Path(tmp) / "should_not_exist"
+            with mock.patch.dict(sys.modules, {"fitz": fake_fitz}):
+                pdf_res = extract_paper_tab.extract_from_pdf(Path(tmp) / "dummy.pdf", [99], out_dir=out_dir)
+            self.assertTrue(closed["flag"])
+            self.assertEqual(pdf_res["matched"], [])
+            self.assertFalse(out_dir.exists())
 
 
 if __name__ == "__main__":

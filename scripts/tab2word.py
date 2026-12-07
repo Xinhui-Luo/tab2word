@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import importlib.util
 import io
 import json
 import os
@@ -73,7 +74,12 @@ BUILTIN_JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
     "cn-thesis-default": {
         "id": "cn-thesis-default",
         "short_name": "中文硕博学位论文",
-        "layout": {"single_column_width_mm": 150.0, "double_column_width_mm": 150.0},
+        "aliases": ["thesis", "cn-thesis", "硕士论文", "博士论文", "学位论文", "毕业论文"],
+        "layout": {
+            "paper_size": "A4",
+            "single_column_width_mm": 150.0,
+            "double_column_width_mm": 150.0,
+        },
         "table": {
             "style": "three-line",
             "top_bottom_rule_pt": 1.5,
@@ -88,7 +94,12 @@ BUILTIN_JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
     "ieee-tro": {
         "id": "ieee-tro",
         "short_name": "IEEE T-RO",
-        "layout": {"single_column_width_mm": 88.9, "double_column_width_mm": 181.8},
+        "aliases": ["T-RO", "TRO", "IEEE TRO"],
+        "layout": {
+            "paper_size": "Letter",
+            "single_column_width_mm": 88.9,
+            "double_column_width_mm": 181.8,
+        },
         "table": {
             "style": "ieee-three-line",
             "top_bottom_rule_pt": 1.0,
@@ -103,7 +114,12 @@ BUILTIN_JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
     "ieee-tac": {
         "id": "ieee-tac",
         "short_name": "IEEE TAC",
-        "layout": {"single_column_width_mm": 88.9, "double_column_width_mm": 181.8},
+        "aliases": ["TAC", "IEEE-TAC"],
+        "layout": {
+            "paper_size": "Letter",
+            "single_column_width_mm": 88.9,
+            "double_column_width_mm": 181.8,
+        },
         "table": {
             "style": "ieee-three-line",
             "top_bottom_rule_pt": 1.0,
@@ -118,7 +134,12 @@ BUILTIN_JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
     "aiaa-jgcd": {
         "id": "aiaa-jgcd",
         "short_name": "AIAA JGCD",
-        "layout": {"single_column_width_mm": 84.0, "double_column_width_mm": 175.0},
+        "aliases": ["JGCD", "AIAA-JGCD"],
+        "layout": {
+            "paper_size": "Letter",
+            "single_column_width_mm": 84.0,
+            "double_column_width_mm": 175.0,
+        },
         "table": {
             "style": "three-line",
             "top_bottom_rule_pt": 1.0,
@@ -133,7 +154,32 @@ BUILTIN_JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
     "hkxb-cn": {
         "id": "hkxb-cn",
         "short_name": "航空学报",
-        "layout": {"single_column_width_mm": 80.0, "double_column_width_mm": 170.0},
+        "aliases": ["HKXB", "航空学报", "AAAS"],
+        "layout": {
+            "paper_size": "A4",
+            "single_column_width_mm": 80.0,
+            "double_column_width_mm": 170.0,
+        },
+        "table": {
+            "style": "three-line",
+            "top_bottom_rule_pt": 1.5,
+            "mid_rule_pt": 0.5,
+            "font_en": "Times New Roman",
+            "font_zh": "宋体",
+            "font_size_pt": 9.0,
+            "caption_position": "top",
+            "header_bold": True,
+        },
+    },
+    "aas-cn": {
+        "id": "aas-cn",
+        "short_name": "自动化学报",
+        "aliases": ["AAS", "自动化学报"],
+        "layout": {
+            "paper_size": "A4",
+            "single_column_width_mm": 80.0,
+            "double_column_width_mm": 170.0,
+        },
         "table": {
             "style": "three-line",
             "top_bottom_rule_pt": 1.5,
@@ -160,6 +206,7 @@ class TableStyleConfig:
     header_bold: bool = True
     caption_position: str = "top"
     width_mm: float = 150.0
+    paper_size: str = "A4"
     journal_id: str = ""
 
 
@@ -199,14 +246,21 @@ def parse_font_size(raw: str | float | int) -> float:
 
 def find_journal_presets_repo() -> Path | None:
     env_dir = os.environ.get("JOURNAL_PRESETS_DIR")
-    candidates = []
+    home = Path.home()
+    candidates: list[Path] = []
     if env_dir:
-        candidates.append(Path(env_dir))
+        candidates.append(Path(env_dir).expanduser())
     candidates.extend(
         [
+            Path(__file__).parent.parent.parent / "journal-presets",
             REPO_ROOT.parent / "journal-presets",
             REPO_ROOT / "journal-presets",
-            Path.home() / "journal-presets",
+            home / ".agents" / "skills" / "journal-presets",
+            home / ".mirasim" / "skills" / "journal-presets",
+            home / ".claude" / "skills" / "journal-presets",
+            home / ".gemini" / "config" / "skills" / "journal-presets",
+            home / ".codex" / "skills" / "journal-presets",
+            home / "journal-presets",
         ]
     )
     for c in candidates:
@@ -218,24 +272,30 @@ def find_journal_presets_repo() -> Path | None:
 def load_journal_preset(query: str) -> dict[str, Any]:
     jp_repo = find_journal_presets_repo()
     if jp_repo is not None:
-        sys.path.insert(0, str(jp_repo / "scripts"))
-        try:
-            import resolve_preset  # type: ignore
-
-            return resolve_preset.find_preset(query)
-        finally:
-            if str(jp_repo / "scripts") in sys.path:
-                sys.path.remove(str(jp_repo / "scripts"))
+        resolver_path = jp_repo / "scripts" / "resolve_preset.py"
+        spec = importlib.util.spec_from_file_location("_tab2word_journal_resolve_preset", resolver_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load journal-presets resolver from {resolver_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.find_preset(query)
 
     q = query.strip().lower()
     if q in BUILTIN_JOURNAL_PRESETS:
         return BUILTIN_JOURNAL_PRESETS[q]
     for p in BUILTIN_JOURNAL_PRESETS.values():
-        if p["short_name"].lower() == q:
+        searchable = [p.get("short_name", ""), *p.get("aliases", [])]
+        if any(str(s).strip().lower() == q for s in searchable if s):
             return p
     raise KeyError(
         f"Journal preset '{query}' not found in built-in presets, and local journal-presets repo was not detected."
     )
+
+
+def _sync_derived_font_sizes(cfg: TableStyleConfig) -> None:
+    """Keep footnote and caption sizes proportional when a smaller table font is selected."""
+    cfg.note_size_pt = min(cfg.note_size_pt, cfg.font_size_pt)
+    cfg.caption_size_pt = min(cfg.caption_size_pt, max(cfg.font_size_pt, 9.0))
 
 
 def apply_journal_preset(cfg: TableStyleConfig, preset: dict[str, Any], span: str = "double") -> TableStyleConfig:
@@ -256,10 +316,13 @@ def apply_journal_preset(cfg: TableStyleConfig, preset: dict[str, Any], span: st
         cfg.header_bold = bool(tab["header_bold"])
     if tab.get("caption_position"):
         cfg.caption_position = tab["caption_position"]
+    if lay.get("paper_size"):
+        cfg.paper_size = str(lay["paper_size"])
     if span == "single" and lay.get("single_column_width_mm"):
         cfg.width_mm = float(lay["single_column_width_mm"])
     elif lay.get("double_column_width_mm"):
         cfg.width_mm = float(lay["double_column_width_mm"])
+    _sync_derived_font_sizes(cfg)
     return cfg
 
 
@@ -356,12 +419,18 @@ def clean_latex_inline(text: str) -> str:
 def _normalize_cell(raw: Any) -> CellSpec:
     if isinstance(raw, CellSpec):
         return raw
+    if raw is None:
+        return CellSpec(text="")
     if isinstance(raw, dict):
+        text_val = raw.get("text", "")
+        colspan_val = raw.get("colspan", 1)
+        rowspan_val = raw.get("rowspan", 1)
+        align_val = raw.get("align", "")
         return CellSpec(
-            text=str(raw.get("text", "")),
-            colspan=max(1, int(raw.get("colspan", 1))),
-            rowspan=max(1, int(raw.get("rowspan", 1))),
-            align=str(raw.get("align", "")).lower(),
+            text="" if text_val is None else str(text_val),
+            colspan=1 if colspan_val is None else max(1, int(colspan_val)),
+            rowspan=1 if rowspan_val is None else max(1, int(rowspan_val)),
+            align="" if align_val is None else str(align_val).lower(),
             bold=bool(raw.get("bold", False)),
             underline=bool(raw.get("underline", False)),
             bottom_rule=bool(raw.get("bottom_rule", False)),
@@ -395,6 +464,8 @@ def _compute_num_cols(headers: list[list[CellSpec]], rows: list[list[CellSpec]])
 
 def _pad_and_finalize(model: TableModel) -> TableModel:
     num_cols = _compute_num_cols(model.headers, model.rows)
+    if num_cols <= 0 or (not model.headers and not model.rows):
+        raise ValueError("Table input is empty (no headers or rows).")
     model.num_cols = num_cols
 
     # Default alignments: first column left, remaining columns center
@@ -418,74 +489,203 @@ def _pad_and_finalize(model: TableModel) -> TableModel:
 
 def parse_json_table(text: str) -> TableModel:
     data = json.loads(text)
-    raw_headers = data.get("headers", [])
+    if not isinstance(data, dict):
+        raise ValueError("JSON table input must be a top-level object (dict).")
+    raw_headers = data.get("headers")
+    if raw_headers is None:
+        raw_headers = []
+    if not isinstance(raw_headers, list):
+        raise ValueError("JSON 'headers' must be a list.")
     if raw_headers and not isinstance(raw_headers[0], list):
         raw_headers = [raw_headers]
     headers = [[_normalize_cell(c) for c in row] for row in raw_headers]
-    rows = [[_normalize_cell(c) for c in row] for row in data.get("rows", [])]
-    alignments = [str(a).lower() for a in data.get("alignments", [])]
-    notes = data.get("notes", [])
-    if isinstance(notes, str):
-        notes = [notes] if notes.strip() else []
+
+    raw_rows = data.get("rows")
+    if raw_rows is None:
+        raw_rows = []
+    if not isinstance(raw_rows, list):
+        raise ValueError("JSON 'rows' must be a list.")
+    rows = [[_normalize_cell(c) for c in row] for row in raw_rows]
+
+    raw_aligns = data.get("alignments") or []
+    alignments = ["" if a is None else str(a).lower() for a in raw_aligns]
+
+    raw_notes = data.get("notes")
+    if raw_notes is None:
+        notes: list[str] = []
+    elif isinstance(raw_notes, str):
+        notes = [raw_notes] if raw_notes.strip() else []
+    elif isinstance(raw_notes, list):
+        notes = [str(n) for n in raw_notes if n is not None and str(n).strip()]
+    else:
+        raise ValueError("JSON 'notes' must be a string or list of strings.")
+
+    cap = data.get("caption")
+    cap_en = data.get("caption_en")
     return _pad_and_finalize(
         TableModel(
             headers=headers,
             rows=rows,
             alignments=alignments,
-            caption=str(data.get("caption", "")),
-            caption_en=str(data.get("caption_en", "")),
-            notes=[str(n) for n in notes],
+            caption="" if cap is None else str(cap),
+            caption_en="" if cap_en is None else str(cap_en),
+            notes=notes,
         )
     )
 
 
+def _has_unescaped_pipe(s: str) -> bool:
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n and s[i + 1] == "|":
+            i += 2
+            continue
+        if s[i] == "|":
+            return True
+        i += 1
+    return False
+
+
+def _is_trailing_unescaped_pipe(s: str) -> bool:
+    if not s.endswith("|"):
+        return False
+    bs = 0
+    i = len(s) - 2
+    while i >= 0 and s[i] == "\\":
+        bs += 1
+        i -= 1
+    return (bs % 2) == 0
+
+
+def _split_md_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if _is_trailing_unescaped_pipe(s):
+        s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n and s[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if s[i] == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(s[i])
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _is_md_separator_line(line: str) -> bool:
+    s = line.strip()
+    if not s or not _has_unescaped_pipe(s):
+        return False
+    cells = _split_md_row(s)
+    if not cells:
+        return False
+    return all(bool(re.match(r"^:?-{1,}:?$", c.replace(" ", ""))) for c in cells)
+
+
+_MD_PROSE_PREFIX_RE = re.compile(
+    r"^(?:note|notes|source|注|说明|表\s*\d|table\s*\d)\s*[:：.]",
+    re.IGNORECASE,
+)
+
+
 def parse_markdown_table(text: str) -> TableModel:
-    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-    caption = ""
-    notes: list[str] = []
-    table_lines: list[str] = []
-    for ln in lines:
-        if "|" in ln:
-            table_lines.append(ln)
-        elif not table_lines and not caption:
-            caption = ln.lstrip("#").strip()
-        elif table_lines:
-            notes.append(ln)
+    raw_lines = text.splitlines()
 
-    if len(table_lines) < 2:
-        raise ValueError("Markdown table must contain at least a header row and separator row.")
-
-    def split_md_row(line: str) -> list[str]:
-        s = line.strip()
-        if s.startswith("|"):
-            s = s[1:]
-        if s.endswith("|"):
-            s = s[:-1]
-        return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
-
-    sep_idx = -1
-    alignments: list[str] = []
-    for idx, ln in enumerate(table_lines):
-        cells = split_md_row(ln)
-        if cells and all(re.match(r"^:?-{2,}:?$", c.replace(" ", "")) for c in cells):
-            sep_idx = idx
-            for c in cells:
-                c = c.replace(" ", "")
-                if c.startswith(":") and c.endswith(":"):
-                    alignments.append("center")
-                elif c.endswith(":"):
-                    alignments.append("right")
-                elif c.startswith(":"):
-                    alignments.append("left")
-                else:
-                    alignments.append("")
+    sep_line_idx = -1
+    for idx in range(1, len(raw_lines)):
+        if _is_md_separator_line(raw_lines[idx]) and _has_unescaped_pipe(raw_lines[idx - 1]):
+            sep_line_idx = idx
             break
+    if sep_line_idx == -1:
+        for idx, ln in enumerate(raw_lines):
+            if _is_md_separator_line(ln):
+                sep_line_idx = idx
+                break
 
-    if sep_idx == -1:
+    if sep_line_idx == -1:
         raise ValueError("Markdown table separator row (---) not found.")
 
-    headers = [[CellSpec(text=clean_latex_inline(c)) for c in split_md_row(ln)] for ln in table_lines[:sep_idx]]
-    rows = [[CellSpec(text=clean_latex_inline(c)) for c in split_md_row(ln)] for ln in table_lines[sep_idx + 1 :]]
+    sep_line = raw_lines[sep_line_idx].strip()
+    sep_cells = _split_md_row(sep_line)
+    sep_cols = len(sep_cells)
+    sep_starts_pipe = sep_line.startswith("|")
+    sep_ends_pipe = _is_trailing_unescaped_pipe(sep_line)
+
+    alignments: list[str] = []
+    for c in sep_cells:
+        c_clean = c.replace(" ", "")
+        if c_clean.startswith(":") and c_clean.endswith(":"):
+            alignments.append("center")
+        elif c_clean.endswith(":"):
+            alignments.append("right")
+        elif c_clean.startswith(":"):
+            alignments.append("left")
+        else:
+            alignments.append("")
+
+    def is_table_row(line: str, *, strict_cols: bool = False) -> bool:
+        s = line.strip()
+        if not s or not _has_unescaped_pipe(s):
+            return False
+        if s.startswith("#") or _MD_PROSE_PREFIX_RE.match(s):
+            return False
+        if sep_starts_pipe and not s.startswith("|"):
+            return False
+        if sep_ends_pipe and not s.endswith("|"):
+            return False
+        if strict_cols or not sep_starts_pipe:
+            return len(_split_md_row(s)) == sep_cols
+        return True
+
+    # Expand upwards to collect header row(s)
+    header_start = sep_line_idx
+    if sep_line_idx > 0:
+        prev = raw_lines[sep_line_idx - 1].strip()
+        if is_table_row(prev) or (
+            prev
+            and _has_unescaped_pipe(prev)
+            and not prev.startswith("#")
+            and not _MD_PROSE_PREFIX_RE.match(prev)
+            and len(_split_md_row(prev)) == sep_cols
+        ):
+            header_start = sep_line_idx - 1
+            j = header_start - 1
+            while j >= 0 and is_table_row(raw_lines[j], strict_cols=True):
+                header_start = j
+                j -= 1
+
+    if header_start == sep_line_idx:
+        raise ValueError("Markdown table must contain at least a header row and separator row.")
+
+    # Expand downwards to collect contiguous data rows
+    data_end = sep_line_idx + 1
+    while data_end < len(raw_lines) and is_table_row(raw_lines[data_end]):
+        data_end += 1
+
+    caption = ""
+    for ln in raw_lines[:header_start]:
+        s = ln.strip()
+        if s:
+            caption = s.lstrip("#").strip()
+            break
+    notes = [ln.strip() for ln in raw_lines[data_end:] if ln.strip()]
+
+    header_lines = raw_lines[header_start:sep_line_idx]
+    row_lines = raw_lines[sep_line_idx + 1 : data_end]
+
+    headers = [[CellSpec(text=clean_latex_inline(c)) for c in _split_md_row(ln)] for ln in header_lines]
+    rows = [[CellSpec(text=clean_latex_inline(c)) for c in _split_md_row(ln)] for ln in row_lines]
 
     # Fill empty alignments with defaults
     final_aligns: list[str] = []
@@ -909,7 +1109,9 @@ def detect_and_parse(text: str, input_type: str = "auto") -> TableModel:
         and ("\\begin{tabular" in s or "\\begin{longtable" in s or "\\toprule" in s or "\\midrule" in s)
     ):
         return parse_latex_table(s)
-    if input_type == "markdown" or (input_type == "auto" and "|" in s and re.search(r"\|?\s*:?-{2,}:?\s*\|", s)):
+    if input_type == "markdown" or (
+        input_type == "auto" and any(_is_md_separator_line(ln) for ln in s.splitlines())
+    ):
         return parse_markdown_table(s)
     if input_type in ("csv", "tsv", "auto"):
         delim = "\t" if input_type == "tsv" else ("," if input_type == "csv" else None)
@@ -1018,8 +1220,8 @@ def apply_auto_highlight(model: TableModel, mode: str) -> None:
 # ---------------------------------------------------------------------------
 
 INLINE_TOKEN_RE = re.compile(
-    r"(\*\*(?:\^[^^]+\^|~[^~]+~|(?!\*\*).)+\*\*"
-    r"|__(?:\^[^^]+\^|~[^~]+~|(?!__).)+__"
+    r"(\*\*(?:\^[^^]+\^|~[^~]+~|(?!\*\*)[\s\S])+\*\*"
+    r"|__(?:\^[^^]+\^|~[^~]+~|(?!__)[\s\S])+__"
     r"|\*(?:\^[^^]+\^|~[^~]+~|[^*])+\*"
     r"|\^[^^]+\^"
     r"|~[^~]+~)"
@@ -1151,9 +1353,15 @@ def _build_run(
     if vert in ("superscript", "subscript"):
         ET.SubElement(rpr, _w("vertAlign")).set(_w("val"), vert)
 
-    t = ET.SubElement(r, _w("t"))
-    t.set(f"{{{XML_NS}}}space", "preserve")
-    t.text = _sanitize_xml_text(text)
+    clean_text = _sanitize_xml_text(text).replace("\r\n", "\n").replace("\r", "\n")
+    segments = clean_text.split("\n")
+    for seg_idx, seg in enumerate(segments):
+        if seg_idx > 0:
+            ET.SubElement(r, _w("br"))
+        if seg or len(segments) == 1:
+            t = ET.SubElement(r, _w("t"))
+            t.set(f"{{{XML_NS}}}space", "preserve")
+            t.text = seg
     return r
 
 
@@ -1254,6 +1462,9 @@ def _expand_grid(
 
 
 def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.Element]:
+    if model.num_cols <= 0 or (not model.headers and not model.rows):
+        raise ValueError("Cannot build an empty table (no headers or rows).")
+
     elements: list[ET.Element] = []
 
     def add_captions(keep_next: bool) -> None:
@@ -1316,11 +1527,14 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
         m.set(_w("w"), val)
         m.set(_w("type"), "dxa")
 
-    # Table grid columns
+    # Table grid columns (distribute remainder twips so sum(gridCol) == tblW exactly)
     tbl_grid = ET.SubElement(tbl, _w("tblGrid"))
-    col_w = int(round(int(_mm_to_twips(cfg.width_mm)) / max(1, model.num_cols)))
-    for _ in range(model.num_cols):
-        ET.SubElement(tbl_grid, _w("gridCol")).set(_w("w"), str(col_w))
+    total_tbl_w = int(_mm_to_twips(cfg.width_mm))
+    num_cols = max(1, model.num_cols)
+    base_col_w, rem_col_w = divmod(total_tbl_w, num_cols)
+    col_widths = [base_col_w + (1 if idx < rem_col_w else 0) for idx in range(num_cols)]
+    for cw in col_widths:
+        ET.SubElement(tbl_grid, _w("gridCol")).set(_w("w"), str(cw))
 
     mid_sz = _pt_to_eighth_pt(cfg.mid_rule_pt)
 
@@ -1341,7 +1555,8 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
                 tc = ET.SubElement(tr, _w("tc"))
                 tc_pr = ET.SubElement(tc, _w("tcPr"))
                 tc_w = ET.SubElement(tc_pr, _w("tcW"))
-                tc_w.set(_w("w"), str(col_w * colspan))
+                span_w = sum(col_widths[col_cursor : col_cursor + colspan]) or (base_col_w * colspan)
+                tc_w.set(_w("w"), str(span_w))
                 tc_w.set(_w("type"), "dxa")
 
                 # ECMA-376 CT_TcPrInner order: tcW -> gridSpan -> vMerge -> tcBorders -> vAlign
@@ -1418,19 +1633,53 @@ RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 
 
-def write_new_docx(elements: list[ET.Element], out_path: Path) -> None:
+PAPER_SIZES_TWIPS: dict[str, tuple[int, int]] = {
+    "a4": (11906, 16838),
+    "letter": (12240, 15840),
+}
+
+
+def _compute_page_geometry(cfg: TableStyleConfig | None) -> tuple[int, int, int, int]:
+    """Return (pg_w, pg_h, margin_tb, margin_lr) in twips so printable width fits cfg.width_mm."""
+    paper_key = (cfg.paper_size if cfg is not None else "A4").strip().lower()
+    if "letter" in paper_key:
+        pg_w, pg_h = PAPER_SIZES_TWIPS["letter"]
+    else:
+        pg_w, pg_h = PAPER_SIZES_TWIPS["a4"]
+
+    default_mar = 1440  # 25.4 mm (1 inch)
+    min_lr_mar = int(round(10.0 * 56.6929))  # 10.0 mm -> 567 twips
+    width_mm = cfg.width_mm if cfg is not None else 150.0
+    tbl_w = int(_mm_to_twips(width_mm))
+
+    if pg_w - 2 * default_mar >= tbl_w:
+        lr_mar = default_mar
+    else:
+        lr_mar = max(min_lr_mar, (pg_w - tbl_w) // 2)
+    return pg_w, pg_h, default_mar, lr_mar
+
+
+def write_new_docx(
+    elements: list[ET.Element], out_path: Path, cfg: TableStyleConfig | None = None
+) -> None:
     doc = ET.Element(_w("document"))
     body = ET.SubElement(doc, _w("body"))
     for el in elements:
         body.append(el)
     # Trailing empty paragraph for smooth editing in Word/WPS
     body.append(ET.Element(_w("p")))
+    pg_w, pg_h, mar_tb, mar_lr = _compute_page_geometry(cfg)
     sect_pr = ET.SubElement(body, _w("sectPr"))
     pg_sz = ET.SubElement(sect_pr, _w("pgSz"))
-    pg_sz.set(_w("w"), "11906")  # A4 width
-    pg_sz.set(_w("h"), "16838")  # A4 height
+    pg_sz.set(_w("w"), str(pg_w))
+    pg_sz.set(_w("h"), str(pg_h))
     pg_mar = ET.SubElement(sect_pr, _w("pgMar"))
-    for side, val in (("top", "1440"), ("right", "1440"), ("bottom", "1440"), ("left", "1440")):
+    for side, val in (
+        ("top", str(mar_tb)),
+        ("right", str(mar_lr)),
+        ("bottom", str(mar_tb)),
+        ("left", str(mar_lr)),
+    ):
         pg_mar.set(_w(side), val)
 
     xml_bytes = ET.tostring(doc, encoding="utf-8", xml_declaration=True)
@@ -1595,7 +1844,12 @@ def append_to_existing_docx(elements: list[ET.Element], target_path: Path) -> Pa
 def _render_html_inline(text: str) -> str:
     parts: list[str] = []
     for tok in tokenize_inline(text):
-        escaped = html.escape(tok["text"])
+        escaped = (
+            html.escape(tok["text"])
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", "<br/>")
+        )
         if tok.get("bold"):
             escaped = f"<strong>{escaped}</strong>"
         if tok.get("underline"):
@@ -1616,9 +1870,15 @@ def render_html(model: TableModel, cfg: TableStyleConfig) -> str:
         f"<div style=\"font-family:{font_css}; font-size:{cfg.font_size_pt}pt;\">",
     ]
     if model.caption and cfg.caption_position == "top":
-        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:4pt 0;\">{_render_html_inline(model.caption)}</p>")
+        out.append(
+            f"<p style=\"text-align:center; font-size:{cfg.caption_size_pt}pt; font-weight:bold; margin:4pt 0;\">"
+            f"{_render_html_inline(model.caption)}</p>"
+        )
     if model.caption_en and cfg.caption_position == "top":
-        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:2pt 0 4pt 0;\">{_render_html_inline(model.caption_en)}</p>")
+        out.append(
+            f"<p style=\"text-align:center; font-size:{cfg.caption_size_pt}pt; font-weight:bold; margin:2pt 0 4pt 0;\">"
+            f"{_render_html_inline(model.caption_en)}</p>"
+        )
 
     out.append(
         f"<table style=\"border-collapse:collapse; width:100%; font-family:{font_css}; font-size:{cfg.font_size_pt}pt; "
@@ -1672,20 +1932,63 @@ def render_html(model: TableModel, cfg: TableStyleConfig) -> str:
         out.append("</tr>")
     out.append("</tbody></table>")
     if model.caption and cfg.caption_position == "bottom":
-        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:4pt 0;\">{_render_html_inline(model.caption)}</p>")
+        out.append(
+            f"<p style=\"text-align:center; font-size:{cfg.caption_size_pt}pt; font-weight:bold; margin:4pt 0;\">"
+            f"{_render_html_inline(model.caption)}</p>"
+        )
     if model.caption_en and cfg.caption_position == "bottom":
-        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:2pt 0 4pt 0;\">{_render_html_inline(model.caption_en)}</p>")
+        out.append(
+            f"<p style=\"text-align:center; font-size:{cfg.caption_size_pt}pt; font-weight:bold; margin:2pt 0 4pt 0;\">"
+            f"{_render_html_inline(model.caption_en)}</p>"
+        )
     for note in model.notes:
         out.append(f"<p style=\"text-align:left; font-size:{cfg.note_size_pt}pt; margin:4pt 0;\">{_render_html_inline(note)}</p>")
     out.append("</div>")
     return "\n".join(out)
 
 
+def _escape_latex_text(s: str) -> str:
+    s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+    s = (
+        s.replace("&", "\\&")
+        .replace("%", "\\%")
+        .replace("$", "\\$")
+        .replace("#", "\\#")
+        .replace("_", "\\_")
+    )
+    s = (
+        s.replace("±", "$\\pm$")
+        .replace("↑", "$\\uparrow$")
+        .replace("↓", "$\\downarrow$")
+        .replace("×", "$\\times$")
+        .replace("≤", "$\\leq$")
+        .replace("≥", "$\\geq$")
+        .replace("≠", "$\\neq$")
+        .replace("°", "$^\\circ$")
+    )
+    return s
+
+
+def _render_latex_inline(text: str) -> str:
+    parts: list[str] = []
+    for tok in tokenize_inline(text):
+        chunk = _escape_latex_text(tok["text"])
+        if tok.get("vert") == "superscript":
+            chunk = f"\\textsuperscript{{{chunk}}}"
+        elif tok.get("vert") == "subscript":
+            chunk = f"\\textsubscript{{{chunk}}}"
+        if tok.get("italic"):
+            chunk = f"\\textit{{{chunk}}}"
+        if tok.get("underline"):
+            chunk = f"\\underline{{{chunk}}}"
+        if tok.get("bold"):
+            chunk = f"\\textbf{{{chunk}}}"
+        parts.append(chunk)
+    return "".join(parts)
+
+
 def _render_latex_cell(cell: CellSpec) -> str:
-    txt = cell.text
-    txt = re.sub(r"\*\*([^*]+)\*\*", r"\\textbf{\1}", txt)
-    txt = re.sub(r"__([^_]+)__", r"\\underline{\1}", txt)
-    txt = txt.replace("%", "\\%").replace("±", "$\\pm$").replace("↑", "$\\uparrow$").replace("↓", "$\\downarrow$")
+    txt = _render_latex_inline(cell.text)
     if cell.bold and "\\textbf{" not in txt:
         txt = f"\\textbf{{{txt}}}"
     if cell.underline and "\\underline{" not in txt:
@@ -1699,29 +2002,75 @@ def _render_latex_cell(cell: CellSpec) -> str:
 
 
 def render_latex(model: TableModel) -> str:
-    col_spec = "".join((a[0] if a in ("left", "center", "right") else "c") for a in model.alignments)
+    num_cols = model.num_cols or _compute_num_cols(model.headers, model.rows)
+    aligns = list(model.alignments)
+    if len(aligns) < num_cols:
+        default_aligns = ["left"] + ["center"] * max(0, num_cols - 1)
+        aligns = aligns + default_aligns[len(aligns) :]
+    col_spec = "".join((a[0] if a in ("left", "center", "right") else "c") for a in aligns[:num_cols])
+
     lines = ["\\begin{table}[htbp]", "\\centering"]
     if model.caption:
-        lines.append(f"\\caption{{{model.caption}}}")
+        lines.append(f"\\caption{{{_render_latex_inline(model.caption)}}}")
+    if model.caption_en:
+        lines.append(f"% English caption: {_render_latex_inline(model.caption_en)}")
     lines.append(f"\\begin{{tabular}}{{{col_spec}}}")
     lines.append("\\toprule")
+
+    active_hdr: dict[int, int] = {}
     for r_idx, hrow in enumerate(model.headers):
-        lines.append(" & ".join(_render_latex_cell(c) for c in hrow) + " \\\\")
-        if r_idx < len(model.headers) - 1:
-            # Emit cmidrule for spanned headers
-            col = 1
-            rules = []
-            for c in hrow:
-                if c.colspan > 1:
-                    rules.append(f"\\cmidrule(lr){{{col}-{col + c.colspan - 1}}}")
-                col += c.colspan
-            if rules:
-                lines.append(" ".join(rules))
+        parts: list[str] = []
+        rules: list[str] = []
+        next_active = {c: rem - 1 for c, rem in active_hdr.items() if rem > 1}
+        vcol = 0
+        for cell in hrow:
+            while vcol in active_hdr:
+                parts.append("")
+                vcol += 1
+            parts.append(_render_latex_cell(cell))
+            if cell.rowspan > 1:
+                for c in range(vcol, vcol + cell.colspan):
+                    next_active[c] = cell.rowspan - 1
+            elif cell.colspan > 1 and r_idx < len(model.headers) - 1:
+                rules.append(f"\\cmidrule(lr){{{vcol + 1}-{vcol + cell.colspan}}}")
+            vcol += cell.colspan
+        while vcol in active_hdr:
+            parts.append("")
+            vcol += 1
+        active_hdr = next_active
+        lines.append(" & ".join(parts) + " \\\\")
+        if rules:
+            lines.append(" ".join(rules))
+
     lines.append("\\midrule")
+    active_body: dict[int, int] = {}
     for r in model.rows:
-        lines.append(" & ".join(_render_latex_cell(c) for c in r) + " \\\\")
+        parts = []
+        next_active = {c: rem - 1 for c, rem in active_body.items() if rem > 1}
+        vcol = 0
+        for cell in r:
+            while vcol in active_body:
+                parts.append("")
+                vcol += 1
+            parts.append(_render_latex_cell(cell))
+            if cell.rowspan > 1:
+                for c in range(vcol, vcol + cell.colspan):
+                    next_active[c] = cell.rowspan - 1
+            vcol += cell.colspan
+        while vcol in active_body:
+            parts.append("")
+            vcol += 1
+        active_body = next_active
+        lines.append(" & ".join(parts) + " \\\\")
+
     lines.append("\\bottomrule")
     lines.append("\\end{tabular}")
+    if model.notes:
+        lines.append("\\begin{tablenotes}")
+        lines.append("\\footnotesize")
+        for note in model.notes:
+            lines.append(f"\\item {_render_latex_inline(note)}")
+        lines.append("\\end{tablenotes}")
     lines.append("\\end{table}")
     return "\n".join(lines)
 
@@ -1731,66 +2080,89 @@ def render_latex(model: TableModel) -> str:
 # ---------------------------------------------------------------------------
 
 LEAKED_LATEX_RE = re.compile(
-    r"\\(?:textbf|underline|multicolumn|multirow|toprule|midrule|bottomrule|pm|uparrow|downarrow|times|mathrm)\b"
+    r"\\(?:textbf|textit|emph|mathbf|bm|underline|multicolumn|multirow"
+    r"|toprule|midrule|bottomrule|hline|cline|cmidrule|begin|end|caption"
+    r"|extracolsep|pm|uparrow|downarrow|times|mathrm)\b"
 )
 
 
-def verify_docx(path: Path) -> dict[str, Any]:
+def verify_docx(path: Path, new_table_count: int | None = None) -> dict[str, Any]:
     with zipfile.ZipFile(path, "r") as zf:
         root = ET.fromstring(zf.read("word/document.xml"))
 
     tables = root.findall(f".//{_w('tbl')}")
-    texts = [t.text or "" for t in root.findall(f".//{_w('t')}")]
+    if new_table_count is not None:
+        target_tables = tables[-new_table_count:] if new_table_count > 0 else []
+        texts = [t.text or "" for tbl in target_tables for t in tbl.findall(f".//{_w('t')}")]
+    else:
+        target_tables = tables[-1:] if tables else []
+        texts = [t.text or "" for t in root.findall(f".//{_w('t')}")]
+
     leaked = sorted({m.group(0) for txt in texts for m in LEAKED_LATEX_RE.finditer(txt)})
 
     three_line_ok = False
     header_repeat_ok = False
     fonts_ok = False
 
-    if tables:
-        tbl = tables[-1]
-        borders = tbl.find(f"{_w('tblPr')}/{_w('tblBorders')}")
-        tbl_borders_ok = False
-        if borders is not None:
-            top = borders.find(_w("top"))
-            bot = borders.find(_w("bottom"))
-            left = borders.find(_w("left"))
-            right = borders.find(_w("right"))
-            inside_h = borders.find(_w("insideH"))
-            inside_v = borders.find(_w("insideV"))
-            tbl_borders_ok = (
-                top is not None
-                and top.get(_w("val")) == "single"
-                and bot is not None
-                and bot.get(_w("val")) == "single"
-                and (left is None or left.get(_w("val")) == "none")
-                and (right is None or right.get(_w("val")) == "none")
-                and (inside_h is None or inside_h.get(_w("val")) == "none")
-                and (inside_v is None or inside_v.get(_w("val")) == "none")
-            )
-
-        header_rows = [
-            tr
-            for tr in tbl.findall(_w("tr"))
-            if tr.find(f"{_w('trPr')}/{_w('tblHeader')}") is not None
-        ]
-        header_repeat_ok = bool(header_rows)
-
-        header_mid_rule_ok = False
-        if header_rows:
-            last_header_tcs = header_rows[-1].findall(_w("tc"))
-            if last_header_tcs:
-                header_mid_rule_ok = all(
-                    (b := tc.find(f"{_w('tcPr')}/{_w('tcBorders')}/{_w('bottom')}")) is not None
-                    and b.get(_w("val")) == "single"
-                    for tc in last_header_tcs
+    if target_tables:
+        all_three_line = True
+        all_header_repeat = True
+        all_fonts = True
+        for tbl in target_tables:
+            borders = tbl.find(f"{_w('tblPr')}/{_w('tblBorders')}")
+            tbl_borders_ok = False
+            if borders is not None:
+                top = borders.find(_w("top"))
+                bot = borders.find(_w("bottom"))
+                left = borders.find(_w("left"))
+                right = borders.find(_w("right"))
+                inside_h = borders.find(_w("insideH"))
+                inside_v = borders.find(_w("insideV"))
+                tbl_borders_ok = (
+                    top is not None
+                    and top.get(_w("val")) == "single"
+                    and bot is not None
+                    and bot.get(_w("val")) == "single"
+                    and (left is None or left.get(_w("val")) == "none")
+                    and (right is None or right.get(_w("val")) == "none")
+                    and (inside_h is None or inside_h.get(_w("val")) == "none")
+                    and (inside_v is None or inside_v.get(_w("val")) == "none")
                 )
 
-        three_line_ok = tbl_borders_ok and header_mid_rule_ok
-        rfonts = tbl.findall(f".//{_w('rFonts')}")
-        fonts_ok = any(rf.get(_w("ascii")) and rf.get(_w("eastAsia")) for rf in rfonts)
+            header_rows = [
+                tr
+                for tr in tbl.findall(_w("tr"))
+                if tr.find(f"{_w('trPr')}/{_w('tblHeader')}") is not None
+            ]
+            tbl_header_ok = bool(header_rows)
 
-    passed = bool(tables) and three_line_ok and header_repeat_ok and fonts_ok and not leaked
+            header_mid_rule_ok = False
+            if header_rows:
+                last_header_tcs = header_rows[-1].findall(_w("tc"))
+                if last_header_tcs:
+                    header_mid_rule_ok = all(
+                        (b := tc.find(f"{_w('tcPr')}/{_w('tcBorders')}/{_w('bottom')}")) is not None
+                        and b.get(_w("val")) == "single"
+                        for tc in last_header_tcs
+                    )
+
+            all_three_line = all_three_line and tbl_borders_ok and header_mid_rule_ok
+            all_header_repeat = all_header_repeat and tbl_header_ok
+
+            runs = tbl.findall(f".//{_w('r')}")
+            rfonts = tbl.findall(f".//{_w('rFonts')}")
+            tbl_fonts_ok = (
+                bool(runs)
+                and len(rfonts) >= len(runs)
+                and all(bool(rf.get(_w("ascii")) and rf.get(_w("eastAsia"))) for rf in rfonts)
+            )
+            all_fonts = all_fonts and tbl_fonts_ok
+
+        three_line_ok = all_three_line
+        header_repeat_ok = all_header_repeat
+        fonts_ok = all_fonts
+
+    passed = bool(target_tables) and three_line_ok and header_repeat_ok and fonts_ok and not leaked
     return {
         "status": "PASS" if passed else "FAIL",
         "table_count": len(tables),
@@ -1961,69 +2333,80 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.file:
-        raw_text = Path(args.file).read_text(encoding="utf-8-sig")
-        in_type = args.input_type
-        if in_type == "auto":
-            ext = Path(args.file).suffix.lower()
-            in_type = {".json": "json", ".md": "markdown", ".csv": "csv", ".tsv": "tsv", ".tex": "latex"}.get(ext, "auto")
-    else:
-        raw_text = sys.stdin.read()
-        in_type = args.input_type
-
-    if not raw_text.strip():
-        print("[ERROR] Empty input.", file=sys.stderr)
-        return 1
-
-    model = detect_and_parse(raw_text, input_type=in_type)
-    if args.caption:
-        model.caption = args.caption
-    if args.caption_en:
-        model.caption_en = args.caption_en
-    if args.note:
-        model.notes.extend(args.note)
-    if args.auto_highlight != "none":
-        apply_auto_highlight(model, args.auto_highlight)
-
-    cfg = TableStyleConfig()
-    if args.journal:
-        preset = load_journal_preset(args.journal)
-        apply_journal_preset(cfg, preset, span=args.span)
-    if args.size:
-        cfg.font_size_pt = parse_font_size(args.size)
-    if args.font_en:
-        cfg.font_en = args.font_en
-    if args.font_zh:
-        cfg.font_zh = args.font_zh
-
-    if args.format == "docx":
-        elements = build_table_elements(model, cfg)
-        if args.append:
-            target = Path(args.append)
-            bak = append_to_existing_docx(elements, target)
-            report = verify_docx(target)
-            report["output"] = str(target.resolve())
-            report["backup"] = str(bak.resolve())
+    try:
+        if args.file:
+            raw_text = Path(args.file).read_text(encoding="utf-8-sig")
+            in_type = args.input_type
+            if in_type == "auto":
+                ext = Path(args.file).suffix.lower()
+                in_type = {".json": "json", ".md": "markdown", ".csv": "csv", ".tsv": "tsv", ".tex": "latex"}.get(ext, "auto")
         else:
-            out_path = Path(args.output) if args.output else Path("table_output.docx")
-            write_new_docx(elements, out_path)
-            report = verify_docx(out_path)
-            report["output"] = str(out_path.resolve())
-        if cfg.journal_id:
-            report["journal_preset"] = cfg.journal_id
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report["status"] == "PASS" else 1
+            raw_text = sys.stdin.read()
+            in_type = args.input_type
 
-    rendered = render_html(model, cfg) if args.format == "html" else render_latex(model)
-    if args.output:
-        Path(args.output).write_text(rendered, encoding="utf-8")
-    if args.clipboard:
-        ok = copy_to_clipboard(rendered, is_html=(args.format == "html"))
-        if not ok:
-            print("[WARN] Clipboard copy unavailable on this environment.", file=sys.stderr)
-    if not args.output:
-        print(rendered)
-    return 0
+        if not raw_text.strip():
+            print("[ERROR] Empty input.", file=sys.stderr)
+            return 1
+
+        model = detect_and_parse(raw_text, input_type=in_type)
+        if args.caption:
+            model.caption = args.caption
+        if args.caption_en:
+            model.caption_en = args.caption_en
+        if args.note:
+            model.notes.extend(args.note)
+        if args.auto_highlight != "none":
+            apply_auto_highlight(model, args.auto_highlight)
+
+        cfg = TableStyleConfig()
+        if args.journal:
+            preset = load_journal_preset(args.journal)
+            apply_journal_preset(cfg, preset, span=args.span)
+        if args.size:
+            cfg.font_size_pt = parse_font_size(args.size)
+            _sync_derived_font_sizes(cfg)
+        if args.font_en:
+            cfg.font_en = args.font_en
+        if args.font_zh:
+            cfg.font_zh = args.font_zh
+
+        if args.format == "docx":
+            if args.clipboard:
+                print(
+                    "[WARN] --clipboard is ignored for --format docx; use --format html --clipboard or --format latex --clipboard.",
+                    file=sys.stderr,
+                )
+            elements = build_table_elements(model, cfg)
+            new_tbl_cnt = sum(1 for el in elements if el.tag == _w("tbl"))
+            if args.append:
+                target = Path(args.append)
+                bak = append_to_existing_docx(elements, target)
+                report = verify_docx(target, new_table_count=new_tbl_cnt)
+                report["output"] = str(target.resolve())
+                report["backup"] = str(bak.resolve())
+            else:
+                out_path = Path(args.output) if args.output else Path("table_output.docx")
+                write_new_docx(elements, out_path, cfg=cfg)
+                report = verify_docx(out_path)
+                report["output"] = str(out_path.resolve())
+            if cfg.journal_id:
+                report["journal_preset"] = cfg.journal_id
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["status"] == "PASS" else 1
+
+        rendered = render_html(model, cfg) if args.format == "html" else render_latex(model)
+        if args.output:
+            Path(args.output).write_text(rendered, encoding="utf-8")
+        if args.clipboard:
+            ok = copy_to_clipboard(rendered, is_html=(args.format == "html"))
+            if not ok:
+                print("[WARN] Clipboard copy unavailable on this environment.", file=sys.stderr)
+        if not args.output:
+            print(rendered)
+        return 0
+    except (KeyError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
