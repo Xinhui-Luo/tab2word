@@ -30,8 +30,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -267,10 +268,14 @@ def apply_journal_preset(cfg: TableStyleConfig, preset: dict[str, Any], span: st
 # ---------------------------------------------------------------------------
 
 LATEX_SYMBOL_MAP = [
+    (r"\\degree\b|\^\{\s*\\circ\s*\}|\^\s*\\circ\b", "°"),
     (r"\\pm\b", "±"),
     (r"\\mp\b", "∓"),
     (r"\\times\b", "×"),
     (r"\\cdot\b", "·"),
+    (r"\\ast\b", "*"),
+    (r"\\dagger\b", "†"),
+    (r"\\ddagger\b", "‡"),
     (r"\\uparrow\b", "↑"),
     (r"\\downarrow\b", "↓"),
     (r"\\leq\b|\\le\b", "≤"),
@@ -278,7 +283,6 @@ LATEX_SYMBOL_MAP = [
     (r"\\neq\b|\\ne\b", "≠"),
     (r"\\approx\b", "≈"),
     (r"\\infty\b", "∞"),
-    (r"\\degree\b|\^\{\\circ\}|\^\\circ", "°"),
     (r"\\alpha\b", "α"),
     (r"\\beta\b", "β"),
     (r"\\gamma\b", "γ"),
@@ -295,32 +299,50 @@ LATEX_SYMBOL_MAP = [
     (r"\\phi\b|\\varphi\b", "φ"),
     (r"\\omega\b", "ω"),
     (r"\\Omega\b", "Ω"),
+]
+
+LATEX_ESCAPED_PUNCT_MAP = [
     (r"\\%", "%"),
     (r"\\_", "_"),
     (r"\\&", "&"),
 ]
 
 
+def _unwrap_math_segment(m: re.Match[str]) -> str:
+    inner = m.group(1)
+    # Handle degree and single-token footnote superscripts inside math mode (e.g. $90^\circ$, $0.45^*$)
+    inner = re.sub(r"\^\{\s*\\circ\s*\}|\^\s*\\circ\b", "°", inner)
+    inner = re.sub(r"\^\\ast\b", "^*^", inner)
+    inner = re.sub(r"\^\\dagger\b", "^†^", inner)
+    inner = re.sub(r"\^\\ddagger\b", "^‡^", inner)
+    inner = re.sub(r"(?<!\^)\^([*†‡])(?!\^)", r"^\1^", inner)
+    return inner
+
+
 def clean_latex_inline(text: str) -> str:
     """Convert common LaTeX cell formatting/symbols into clean markdown-like rich text."""
     s = text.strip()
-    # Unwrap $...$
-    s = re.sub(r"\$([^$]+)\$", r"\1", s)
-    # \textbf{...} / \mathbf{...} -> **...**
-    s = re.sub(r"\\(?:textbf|mathbf|bm)\{([^{}]+)\}", r"**\1**", s)
-    # \underline{...} -> __...__
-    s = re.sub(r"\\underline\{([^{}]+)\}", r"__\1__", s)
-    # \textit{...} / \emph{...} -> *...*
-    s = re.sub(r"\\(?:textit|emph)\{([^{}]+)\}", r"*\1*", s)
-    # \mathrm{...} / \text{...} -> plain
-    s = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]+)\}", r"\1", s)
-    # Superscripts & subscripts: ^{...} -> ^...^, _{...} -> ~...~
-    s = re.sub(r"\^\{([^{}]+)\}", r"^\1^", s)
-    s = re.sub(r"_\{([^{}]+)\}", r"~\1~", s)
-    # Apply symbol replacements
+    # Unwrap $...$ while preserving math-mode superscripts & degrees
+    s = re.sub(r"\$([^$]+)\$", _unwrap_math_segment, s)
+    # Apply symbol replacements BEFORE ^{...} -> ^...^ so ^{\circ} becomes ° cleanly
     for pat, repl in LATEX_SYMBOL_MAP:
         s = re.sub(pat, repl, s)
-    # Clean residual braces & extra spaces
+    # Superscripts & subscripts: ^{...} -> ^...^, _{...} -> ~...~ (ignoring escaped \_)
+    s = re.sub(r"\^\{([^{}]+)\}", r"^\1^", s)
+    s = re.sub(r"(?<!\\)_\{([^{}]+)\}", r"~\1~", s)
+    # Unwrap nested LaTeX inline formatting macros iteratively
+    for _ in range(6):
+        prev = s
+        s = re.sub(r"\\(?:textbf|mathbf|bm)\{([^{}]+)\}", r"**\1**", s)
+        s = re.sub(r"\\underline\{([^{}]+)\}", r"__\1__", s)
+        s = re.sub(r"\\(?:textit|emph)\{([^{}]+)\}", r"*\1*", s)
+        s = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]+)\}", r"\1", s)
+        if s == prev:
+            break
+    # Escaped LaTeX punctuation
+    for pat, repl in LATEX_ESCAPED_PUNCT_MAP:
+        s = re.sub(pat, repl, s)
+    # Clean spacing macros & extra spaces
     s = re.sub(r"\\[,;!]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -347,13 +369,28 @@ def _normalize_cell(raw: Any) -> CellSpec:
     return CellSpec(text=str(raw))
 
 
+def _section_num_cols(section: list[list[CellSpec]]) -> int:
+    max_w = 0
+    active: dict[int, int] = {}
+    for row in section:
+        vcol = 0
+        next_active = {c: rem - 1 for c, rem in active.items() if rem > 1}
+        for cell in row:
+            while vcol in active:
+                vcol += 1
+            if cell.rowspan > 1:
+                for c in range(vcol, vcol + cell.colspan):
+                    next_active[c] = cell.rowspan - 1
+            vcol += cell.colspan
+        row_w = max(vcol, (max(active) + 1) if active else 0)
+        if row_w > max_w:
+            max_w = row_w
+        active = next_active
+    return max_w
+
+
 def _compute_num_cols(headers: list[list[CellSpec]], rows: list[list[CellSpec]]) -> int:
-    max_cols = 0
-    for r in headers + rows:
-        width = sum(c.colspan for c in r)
-        if width > max_cols:
-            max_cols = width
-    return max_cols
+    return max(_section_num_cols(headers), _section_num_cols(rows))
 
 
 def _pad_and_finalize(model: TableModel) -> TableModel:
@@ -366,12 +403,14 @@ def _pad_and_finalize(model: TableModel) -> TableModel:
         model.alignments = model.alignments + default_aligns[len(model.alignments) :]
     model.alignments = model.alignments[:num_cols]
 
-    # Mark bottom_rule on the last header row cells & any multi-level spanned header cells
+    # Mark bottom_rule on any header cell reaching the bottom of the header (including rowspan cells)
+    # and on multi-column spanning super-header cells (cmidrule)
     if model.headers:
+        header_count = len(model.headers)
         for r_idx, hrow in enumerate(model.headers):
-            is_last_header = r_idx == len(model.headers) - 1
             for cell in hrow:
-                if is_last_header or cell.colspan > 1:
+                eff_rowspan = min(cell.rowspan, header_count - r_idx)
+                if r_idx + eff_rowspan == header_count or cell.colspan > 1:
                     cell.bottom_rule = True
 
     return model
@@ -499,97 +538,357 @@ def _split_latex_row(row_str: str) -> list[str]:
     return parts
 
 
+def _strip_latex_comment(line: str) -> str:
+    """Strip unescaped LaTeX % comments while keeping escaped \\% and line-break \\\\%."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == "%":
+            return line[:i]
+        i += 1
+    return line
+
+
+def _read_balanced_group(
+    src: str, pos: int, open_ch: str = "{", close_ch: str = "}"
+) -> tuple[str, int] | None:
+    """Read a balanced {...} or [...] group starting at pos (ignoring escaped delimiters)."""
+    n = len(src)
+    while pos < n and src[pos].isspace():
+        pos += 1
+    if pos >= n or src[pos] != open_ch:
+        return None
+    depth = 0
+    start = pos + 1
+    i = pos
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return src[start:i], i + 1
+        i += 1
+    return None
+
+
+def _parse_latex_col_spec(spec: str) -> list[str]:
+    """Parse LaTeX tabular column spec into alignment strings ('left'/'center'/'right'),
+    properly skipping nested brace groups like p{3cm}, m{2cm}, @{...}, >{...}, and expanding *{N}{...}.
+    """
+    aligns: list[str] = []
+    pending_align = ""
+    i = 0
+    n = len(spec)
+    while i < n:
+        ch = spec[i]
+        if ch.isspace() or ch == "|":
+            i += 1
+            continue
+        if ch in ("@", "!", "<"):
+            grp = _read_balanced_group(spec, i + 1, "{", "}")
+            i = grp[1] if grp is not None else i + 1
+            continue
+        if ch == ">":
+            grp = _read_balanced_group(spec, i + 1, "{", "}")
+            if grp is not None:
+                decl, i = grp
+                if "\\centering" in decl:
+                    pending_align = "center"
+                elif "\\raggedleft" in decl:
+                    pending_align = "right"
+                elif "\\raggedright" in decl:
+                    pending_align = "left"
+            else:
+                i += 1
+            continue
+        if ch == "*":
+            g_cnt = _read_balanced_group(spec, i + 1, "{", "}")
+            if g_cnt is not None:
+                g_sub = _read_balanced_group(spec, g_cnt[1], "{", "}")
+                if g_sub is not None:
+                    try:
+                        count = max(0, int(g_cnt[0].strip()))
+                    except ValueError:
+                        count = 0
+                    sub_aligns = _parse_latex_col_spec(g_sub[0])
+                    aligns.extend(sub_aligns * count)
+                    pending_align = ""
+                    i = g_sub[1]
+                    continue
+            i += 1
+            continue
+        if ch in ("p", "m", "b"):
+            grp = _read_balanced_group(spec, i + 1, "{", "}")
+            i = grp[1] if grp is not None else i + 1
+            aligns.append(pending_align or "left")
+            pending_align = ""
+            continue
+        if ch == "D":
+            pos = i + 1
+            for _ in range(3):
+                grp = _read_balanced_group(spec, pos, "{", "}")
+                if grp is None:
+                    break
+                pos = grp[1]
+            i = pos
+            aligns.append(pending_align or "center")
+            pending_align = ""
+            continue
+        if ch == "S":
+            opt = _read_balanced_group(spec, i + 1, "[", "]")
+            i = opt[1] if opt is not None else i + 1
+            aligns.append(pending_align or "center")
+            pending_align = ""
+            continue
+        if ch in ("l", "L", "J", "X"):
+            aligns.append(pending_align or "left")
+            pending_align = ""
+            i += 1
+            continue
+        if ch in ("c", "C"):
+            aligns.append(pending_align or "center")
+            pending_align = ""
+            i += 1
+            continue
+        if ch in ("r", "R"):
+            aligns.append(pending_align or "right")
+            pending_align = ""
+            i += 1
+            continue
+        i += 1
+    return aligns
+
+
+def _extract_latex_caption(src: str) -> str:
+    m = re.search(r"\\caption\b", src)
+    if not m:
+        return ""
+    pos = m.end()
+    opt = _read_balanced_group(src, pos, "[", "]")
+    if opt is not None:
+        pos = opt[1]
+    grp = _read_balanced_group(src, pos, "{", "}")
+    return clean_latex_inline(grp[0]) if grp is not None else ""
+
+
+def _strip_latex_command_arg(src: str, cmd: str, has_opt: bool = False) -> str:
+    """Remove all occurrences of \\cmd[...]{...} (with balanced braces) from src."""
+    pat = re.compile(rf"\\{cmd}\b")
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = pat.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        out.append(src[pos : m.start()])
+        cur = m.end()
+        if has_opt:
+            opt = _read_balanced_group(src, cur, "[", "]")
+            if opt is not None:
+                cur = opt[1]
+        grp = _read_balanced_group(src, cur, "{", "}")
+        if grp is not None:
+            pos = grp[1]
+        else:
+            out.append(m.group(0))
+            pos = m.end()
+    return "".join(out)
+
+
+def _extract_latex_tabular(src: str) -> tuple[list[str], str, str]:
+    m = re.search(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}", src)
+    if not m:
+        return [], src, ""
+    env_name = m.group(1)
+    pos = m.end()
+
+    # Optional [pos] before width (rare) or before col_spec
+    opt = _read_balanced_group(src, pos, "[", "]")
+    if opt is not None:
+        pos = opt[1]
+
+    # Width argument {width} for tabular*, tabularx, tabulary
+    if env_name in ("tabular*", "tabularx", "tabulary"):
+        w_grp = _read_balanced_group(src, pos, "{", "}")
+        if w_grp is not None:
+            pos = w_grp[1]
+        opt2 = _read_balanced_group(src, pos, "[", "]")
+        if opt2 is not None:
+            pos = opt2[1]
+
+    spec_grp = _read_balanced_group(src, pos, "{", "}")
+    alignments: list[str] = []
+    if spec_grp is not None:
+        alignments = _parse_latex_col_spec(spec_grp[0])
+        pos = spec_grp[1]
+
+    end_tag = f"\\end{{{env_name}}}"
+    end_idx = src.find(end_tag, pos)
+    body = src[pos:end_idx] if end_idx != -1 else src[pos:]
+    return alignments, body, env_name
+
+
+def _normalize_longtable_body(body: str) -> str:
+    """Remove in-body \\caption/\\label and repeated continuation header/footer blocks in longtable."""
+    s = _strip_latex_command_arg(body, "caption", has_opt=True)
+    s = _strip_latex_command_arg(s, "label", has_opt=False)
+    marker_re = re.compile(r"\\(?:endfirsthead|endhead|endfoot|endlastfoot)\b")
+    markers = list(marker_re.finditer(s))
+    if not markers:
+        return s
+    first_head_end = markers[0].start()
+    last_marker_end = markers[-1].end()
+    head_part = s[:first_head_end]
+    tail_part = s[last_marker_end:]
+    if not re.search(r"\\(?:midrule|hline)\b", head_part):
+        return f"{head_part}\n\\midrule\n{tail_part}"
+    return f"{head_part}\n{tail_part}"
+
+
+def _parse_latex_cell_wrappers(content: str) -> tuple[str, int, int, str]:
+    """Unwrap \\multicolumn and \\multirow wrappers (in either nesting order) using balanced braces."""
+    colspan = 1
+    rowspan = 1
+    align = ""
+    s = content.strip()
+    while True:
+        changed = False
+        if s.startswith("\\multicolumn"):
+            pos = len("\\multicolumn")
+            g1 = _read_balanced_group(s, pos, "{", "}")
+            if g1 is not None:
+                g2 = _read_balanced_group(s, g1[1], "{", "}")
+                if g2 is not None:
+                    g3 = _read_balanced_group(s, g2[1], "{", "}")
+                    if g3 is not None and not s[g3[1] :].strip():
+                        try:
+                            colspan = max(1, int(g1[0].strip()))
+                        except ValueError:
+                            colspan = 1
+                        spec_aligns = _parse_latex_col_spec(g2[0])
+                        if spec_aligns:
+                            align = spec_aligns[0]
+                        s = g3[0].strip()
+                        changed = True
+        if not changed and s.startswith("\\multirow"):
+            pos = len("\\multirow")
+            opt1 = _read_balanced_group(s, pos, "[", "]")
+            if opt1 is not None:
+                pos = opt1[1]
+            g1 = _read_balanced_group(s, pos, "{", "}")
+            if g1 is not None:
+                pos = g1[1]
+                opt2 = _read_balanced_group(s, pos, "[", "]")
+                if opt2 is not None:
+                    pos = opt2[1]
+                g2 = _read_balanced_group(s, pos, "{", "}")
+                if g2 is not None:
+                    pos = g2[1]
+                    opt3 = _read_balanced_group(s, pos, "[", "]")
+                    if opt3 is not None:
+                        pos = opt3[1]
+                    g3 = _read_balanced_group(s, pos, "{", "}")
+                    if g3 is not None and not s[g3[1] :].strip():
+                        try:
+                            rowspan = max(1, int(g1[0].strip()))
+                        except ValueError:
+                            rowspan = 1
+                        s = g3[0].strip()
+                        changed = True
+        if not changed:
+            break
+    return s, colspan, rowspan, align
+
+
+_BOOKTABS_RULE_RE = re.compile(
+    r"\\(?:toprule|midrule|bottomrule|addlinespace)\b(?:\s*\[[^\]]*\])?"
+    r"|\\cmidrule\b(?:\s*\[[^\]]*\])?(?:\s*\([^)]*\))?(?:\s*\[[^\]]*\])?\s*\{[^}]*\}"
+    r"|\\(?:hline|morecmidrules)\b|\\cline\b\s*\{[^}]*\}"
+)
+
+
 def parse_latex_table(text: str) -> TableModel:
-    # Remove LaTeX comments
-    cleaned_lines = [re.sub(r"(?<!\\)%.*$", "", ln) for ln in text.splitlines()]
+    # Remove LaTeX comments (preserving \% and line-break \\%)
+    cleaned_lines = [_strip_latex_comment(ln) for ln in text.splitlines()]
     src = "\n".join(cleaned_lines)
 
-    caption = ""
-    cap_m = re.search(r"\\caption\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", src)
-    if cap_m:
-        caption = clean_latex_inline(cap_m.group(1))
-
-    # Extract tabular body
-    tab_m = re.search(
-        r"\\begin\{tabular\*?\}[\s\S]*?\{([^}]*)\}([\s\S]*?)\\end\{tabular\*?\}",
-        src,
-    )
-    alignments: list[str] = []
-    if tab_m:
-        col_spec = tab_m.group(1)
-        body = tab_m.group(2)
-        for ch in col_spec:
-            if ch == "l":
-                alignments.append("left")
-            elif ch == "c":
-                alignments.append("center")
-            elif ch == "r":
-                alignments.append("right")
-    else:
-        body = src
+    caption = _extract_latex_caption(src)
+    alignments, body, env_name = _extract_latex_tabular(src)
+    if env_name == "longtable":
+        body = _normalize_longtable_body(body)
 
     # Split rows by \\
     raw_rows = re.split(r"\\\\(?:\s*\[[^\]]*\])?", body)
     headers: list[list[CellSpec]] = []
     rows: list[list[CellSpec]] = []
     seen_midrule = False
+    active_rowspans: dict[int, int] = {}
 
     for raw_row in raw_rows:
         r = raw_row.strip()
         if not r:
             continue
-        has_midrule_before = bool(re.search(r"\\midrule\b|\\hline\b", r))
+        has_midrule_before = bool(re.search(r"\\midrule\b(?:\s*\[[^\]]*\])?|\\hline\b", r))
         # Check if midrule is at start (separating header from body)
-        if re.match(r"^(?:\\midrule|\\hline)\b", r) and headers:
+        if re.match(r"^(?:\\addlinespace\b(?:\s*\[[^\]]*\])?\s*)*(?:\\midrule\b(?:\s*\[[^\]]*\])?|\\hline\b)", r) and headers:
+            if not seen_midrule:
+                active_rowspans.clear()
             seen_midrule = True
-        # Strip rule commands
-        r_clean = re.sub(
-            r"\\(?:toprule|midrule|bottomrule|hline|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})",
-            "",
-            r,
-        ).strip()
+        # Strip rule commands (including optional [width] and (trim) args)
+        r_clean = _BOOKTABS_RULE_RE.sub("", r).strip()
         if not r_clean:
             if has_midrule_before and headers:
+                if not seen_midrule:
+                    active_rowspans.clear()
                 seen_midrule = True
             continue
 
         cells_raw = _split_latex_row(r_clean)
         row_cells: list[CellSpec] = []
+        prev_active = dict(active_rowspans)
+        next_active = {c: rem - 1 for c, rem in prev_active.items() if rem > 1}
+        vcol = 0
+
         for c_str in cells_raw:
-            colspan = 1
-            rowspan = 1
-            align = ""
-            content = c_str.strip()
+            content, colspan, rowspan, align = _parse_latex_cell_wrappers(c_str)
+            cleaned_text = clean_latex_inline(content)
 
-            mc = re.match(r"^\\multicolumn\{(\d+)\}\{([^}]*)\}\{([\s\S]*)\}$", content)
-            if mc:
-                colspan = int(mc.group(1))
-                spec = mc.group(2)
-                if "l" in spec:
-                    align = "left"
-                elif "r" in spec:
-                    align = "right"
-                elif "c" in spec:
-                    align = "center"
-                content = mc.group(3).strip()
+            # Consume standard LaTeX empty placeholder cells under active \multirow spans
+            if cleaned_text == "" and all(c in prev_active for c in range(vcol, vcol + colspan)):
+                vcol += colspan
+                continue
 
-            mr = re.match(r"^\\multirow\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}$", content)
-            if mr:
-                rowspan = int(mr.group(1))
-                content = mr.group(2).strip()
+            # If a non-empty cell starts on an occupied rowspan slot (omitted '&'), advance past it
+            while vcol in prev_active:
+                vcol += 1
+
+            if rowspan > 1:
+                for c in range(vcol, vcol + colspan):
+                    next_active[c] = rowspan - 1
 
             row_cells.append(
                 CellSpec(
-                    text=clean_latex_inline(content),
+                    text=cleaned_text,
                     colspan=colspan,
                     rowspan=rowspan,
                     align=align,
                 )
             )
+            vcol += colspan
+
+        active_rowspans = next_active
 
         if not seen_midrule:
             headers.append(row_cells)
-            # If no explicit \midrule was seen yet and first row has no colspan, wait for next row to confirm
         else:
             rows.append(row_cells)
 
@@ -602,11 +901,12 @@ def parse_latex_table(text: str) -> TableModel:
 
 
 def detect_and_parse(text: str, input_type: str = "auto") -> TableModel:
-    s = text.strip()
+    s = text.lstrip("\ufeff").strip()
     if input_type == "json" or (input_type == "auto" and s.startswith("{")):
         return parse_json_table(s)
     if input_type == "latex" or (
-        input_type == "auto" and ("\\begin{tabular" in s or "\\toprule" in s or "\\midrule" in s)
+        input_type == "auto"
+        and ("\\begin{tabular" in s or "\\begin{longtable" in s or "\\toprule" in s or "\\midrule" in s)
     ):
         return parse_latex_table(s)
     if input_type == "markdown" or (input_type == "auto" and "|" in s and re.search(r"\|?\s*:?-{2,}:?\s*\|", s)):
@@ -621,40 +921,85 @@ def detect_and_parse(text: str, input_type: str = "auto") -> TableModel:
 # Auto-highlight best (bold) & second-best (underline) numeric values
 # ---------------------------------------------------------------------------
 
+_LEADING_NUM_RE = re.compile(
+    r"^([+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+
 
 def _extract_leading_float(text: str) -> float | None:
-    plain = re.sub(r"\*\*|__|\*|\^[^^]+\^|~[^~]+~", "", text).strip()
-    m = re.match(r"^([+-]?\d+(?:\.\d+)?)", plain)
+    s = text.replace("\u2212", "-")
+    # Handle LaTeX/Unicode scientific notation like "1.2 × 10^-3^" before stripping superscripts
+    s = re.sub(
+        r"(?<![A-Za-z0-9])([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX]\s*10\^([+-]?\d+)\^",
+        r"\1e\2",
+        s,
+    )
+    plain = re.sub(r"\^[^^]+\^|~[^~]+~", "", s)
+    plain = re.sub(r"\*\*|__|\*", "", plain).strip()
+    m = _LEADING_NUM_RE.match(plain)
     if not m:
         return None
     try:
-        return float(m.group(1))
+        return float(m.group(1).replace(",", ""))
     except ValueError:
         return None
+
+
+def _map_visual_columns(section: list[list[CellSpec]], num_cols: int) -> list[list[CellSpec | None]]:
+    """Map every row of a table section to visual columns [0..num_cols-1], respecting colspan/rowspan."""
+    grid: list[list[CellSpec | None]] = [[None] * num_cols for _ in range(len(section))]
+    for r_idx, row in enumerate(section):
+        c_idx = 0
+        for cell in row:
+            while c_idx < num_cols and grid[r_idx][c_idx] is not None:
+                c_idx += 1
+            if c_idx >= num_cols:
+                break
+            colspan = min(cell.colspan, num_cols - c_idx)
+            rowspan = min(cell.rowspan, len(section) - r_idx)
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    grid[r_idx + dr][c_idx + dc] = cell
+            c_idx += colspan
+    return grid
 
 
 def apply_auto_highlight(model: TableModel, mode: str) -> None:
     """mode: 'max', 'min', or 'header-arrow' (detect ↑ / ↓ in header)."""
     if not model.rows or not model.headers:
         return
-    last_header = model.headers[-1]
+    header_grid = _map_visual_columns(model.headers, model.num_cols)
+    body_grid = _map_visual_columns(model.rows, model.num_cols)
+
     for col_idx in range(1, model.num_cols):
         col_mode = mode
         if mode == "header-arrow":
-            h_text = last_header[col_idx].text if col_idx < len(last_header) else ""
-            if "↑" in h_text:
-                col_mode = "max"
-            elif "↓" in h_text:
-                col_mode = "min"
-            else:
+            detected = ""
+            # Check bottom-most header cell covering col_idx first, then parent spanning headers
+            for r_idx in range(len(header_grid) - 1, -1, -1):
+                hcell = header_grid[r_idx][col_idx]
+                if hcell is None:
+                    continue
+                if "↑" in hcell.text:
+                    detected = "max"
+                    break
+                if "↓" in hcell.text:
+                    detected = "min"
+                    break
+            if not detected:
                 continue
+            col_mode = detected
 
         scored: list[tuple[float, CellSpec]] = []
-        for row in model.rows:
-            if col_idx < len(row):
-                val = _extract_leading_float(row[col_idx].text)
-                if val is not None:
-                    scored.append((val, row[col_idx]))
+        seen_ids: set[int] = set()
+        for r_idx in range(len(body_grid)):
+            cell = body_grid[r_idx][col_idx]
+            if cell is None or cell.colspan > 1 or id(cell) in seen_ids:
+                continue
+            seen_ids.add(id(cell))
+            val = _extract_leading_float(cell.text)
+            if val is not None:
+                scored.append((val, cell))
 
         if len(scored) < 2:
             continue
@@ -673,31 +1018,76 @@ def apply_auto_highlight(model: TableModel, mode: str) -> None:
 # ---------------------------------------------------------------------------
 
 INLINE_TOKEN_RE = re.compile(
-    r"(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|\^[^^]+\^|~[^~]+~)"
+    r"(\*\*(?:\^[^^]+\^|~[^~]+~|(?!\*\*).)+\*\*"
+    r"|__(?:\^[^^]+\^|~[^~]+~|(?!__).)+__"
+    r"|\*(?:\^[^^]+\^|~[^~]+~|[^*])+\*"
+    r"|\^[^^]+\^"
+    r"|~[^~]+~)"
 )
 
 
-def tokenize_inline(text: str) -> list[dict[str, Any]]:
+def _tokenize_inline_recursive(
+    text: str,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+    underline: bool = False,
+    vert: str = "",
+) -> list[dict[str, Any]]:
+    def make_tok(
+        t: str,
+        b: bool = bold,
+        it: bool = italic,
+        u: bool = underline,
+        v: str = vert,
+    ) -> dict[str, Any]:
+        tok: dict[str, Any] = {"text": t}
+        if b:
+            tok["bold"] = True
+        if it:
+            tok["italic"] = True
+        if u:
+            tok["underline"] = True
+        if v:
+            tok["vert"] = v
+        return tok
+
     tokens: list[dict[str, Any]] = []
     pos = 0
     for m in INLINE_TOKEN_RE.finditer(text):
         if m.start() > pos:
-            tokens.append({"text": text[pos : m.start()]})
+            tokens.append(make_tok(text[pos : m.start()]))
         tok = m.group(0)
-        if tok.startswith("**") and tok.endswith("**"):
-            tokens.append({"text": tok[2:-2], "bold": True})
-        elif tok.startswith("__") and tok.endswith("__"):
-            tokens.append({"text": tok[2:-2], "underline": True})
-        elif tok.startswith("*") and tok.endswith("*"):
-            tokens.append({"text": tok[1:-1], "italic": True})
-        elif tok.startswith("^") and tok.endswith("^"):
-            tokens.append({"text": tok[1:-1], "vert": "superscript"})
-        elif tok.startswith("~") and tok.endswith("~"):
-            tokens.append({"text": tok[1:-1], "vert": "subscript"})
+        if tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+            tokens.extend(
+                _tokenize_inline_recursive(
+                    tok[2:-2], bold=True, italic=italic, underline=underline, vert=vert
+                )
+            )
+        elif tok.startswith("__") and tok.endswith("__") and len(tok) > 4:
+            tokens.extend(
+                _tokenize_inline_recursive(
+                    tok[2:-2], bold=bold, italic=italic, underline=True, vert=vert
+                )
+            )
+        elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+            tokens.extend(
+                _tokenize_inline_recursive(
+                    tok[1:-1], bold=bold, italic=True, underline=underline, vert=vert
+                )
+            )
+        elif tok.startswith("^") and tok.endswith("^") and len(tok) > 2:
+            tokens.append(make_tok(tok[1:-1], v="superscript"))
+        elif tok.startswith("~") and tok.endswith("~") and len(tok) > 2:
+            tokens.append(make_tok(tok[1:-1], v="subscript"))
         pos = m.end()
     if pos < len(text):
-        tokens.append({"text": text[pos:]})
-    return tokens or [{"text": ""}]
+        tokens.append(make_tok(text[pos:]))
+    return tokens
+
+
+def tokenize_inline(text: str) -> list[dict[str, Any]]:
+    return _tokenize_inline_recursive(text) or [{"text": ""}]
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +1111,14 @@ def _mm_to_twips(mm: float) -> str:
     return str(int(round(mm * 56.6929)))
 
 
+_XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _sanitize_xml_text(text: str) -> str:
+    """Strip illegal XML 1.0 control characters before inserting into <w:t>."""
+    return _XML_ILLEGAL_CHARS_RE.sub("", text)
+
+
 def _build_run(
     text: str,
     cfg: TableStyleConfig,
@@ -738,15 +1136,16 @@ def _build_run(
     rfonts.set(_w("cs"), cfg.font_en)
     rfonts.set(_w("eastAsia"), cfg.font_zh)
 
-    sz = _pt_to_half_pt(size_pt)
-    ET.SubElement(rpr, _w("sz")).set(_w("val"), sz)
-    ET.SubElement(rpr, _w("szCs")).set(_w("val"), sz)
+    # ECMA-376 CT_RPr order: rFonts -> b -> bCs -> i -> iCs -> sz -> szCs -> u -> vertAlign
     if bold:
         ET.SubElement(rpr, _w("b"))
         ET.SubElement(rpr, _w("bCs"))
     if italic:
         ET.SubElement(rpr, _w("i"))
         ET.SubElement(rpr, _w("iCs"))
+    sz = _pt_to_half_pt(size_pt)
+    ET.SubElement(rpr, _w("sz")).set(_w("val"), sz)
+    ET.SubElement(rpr, _w("szCs")).set(_w("val"), sz)
     if underline:
         ET.SubElement(rpr, _w("u")).set(_w("val"), "single")
     if vert in ("superscript", "subscript"):
@@ -754,7 +1153,7 @@ def _build_run(
 
     t = ET.SubElement(r, _w("t"))
     t.set(f"{{{XML_NS}}}space", "preserve")
-    t.text = text
+    t.text = _sanitize_xml_text(text)
     return r
 
 
@@ -771,15 +1170,22 @@ def _build_paragraph(
 ) -> ET.Element:
     p = ET.Element(_w("p"))
     ppr = ET.SubElement(p, _w("pPr"))
+    # ECMA-376 CT_PPrBase order: keepNext -> spacing -> ind -> jc
     if keep_next:
         ET.SubElement(ppr, _w("keepNext"))
-    jc = ET.SubElement(ppr, _w("jc"))
-    jc.set(_w("val"), align if align in ("left", "center", "right") else "center")
     spacing = ET.SubElement(ppr, _w("spacing"))
     spacing.set(_w("before"), str(space_before))
     spacing.set(_w("after"), str(space_after))
     spacing.set(_w("line"), "240")
     spacing.set(_w("lineRule"), "auto")
+    # Explicitly reset indentation so cells/captions/notes never inherit Chinese Normal 2-char first-line indent
+    ind = ET.SubElement(ppr, _w("ind"))
+    ind.set(_w("left"), "0")
+    ind.set(_w("right"), "0")
+    ind.set(_w("firstLine"), "0")
+    ind.set(_w("firstLineChars"), "0")
+    jc = ET.SubElement(ppr, _w("jc"))
+    jc.set(_w("val"), align if align in ("left", "center", "right") else "center")
 
     for tok in tokenize_inline(text):
         p.append(
@@ -796,9 +1202,12 @@ def _build_paragraph(
     return p
 
 
-def _expand_grid(rows: list[list[CellSpec]], num_cols: int) -> list[list[dict[str, Any]]]:
+def _expand_grid(
+    rows: list[list[CellSpec]], num_cols: int, is_header: bool = False
+) -> list[list[dict[str, Any]]]:
     """Expand colspan/rowspan into a rectangular grid with OOXML vMerge markers."""
     grid: list[list[dict[str, Any] | None]] = [[None] * num_cols for _ in range(len(rows))]
+    total_rows = len(rows)
     for r_idx, row in enumerate(rows):
         c_idx = 0
         for cell in row:
@@ -807,10 +1216,19 @@ def _expand_grid(rows: list[list[CellSpec]], num_cols: int) -> list[list[dict[st
             if c_idx >= num_cols:
                 break
             colspan = min(cell.colspan, num_cols - c_idx)
-            rowspan = min(cell.rowspan, len(rows) - r_idx)
+            rowspan = min(cell.rowspan, total_rows - r_idx)
+            reaches_header_bottom = is_header and (r_idx + rowspan == total_rows)
             for dr in range(rowspan):
+                is_bottom_slice = dr == rowspan - 1
+                # Never draw bottom_rule on intermediate rowspan slices (dr < rowspan - 1);
+                # always draw bottom_rule on the bottom-most slice if reaching the header bottom or flagged.
+                eff_bottom = (cell.bottom_rule or reaches_header_bottom) if is_bottom_slice else False
+                if dr == 0:
+                    slice_cell = replace(cell, bottom_rule=eff_bottom)
+                else:
+                    slice_cell = CellSpec(text="", bottom_rule=eff_bottom)
                 entry = {
-                    "cell": cell if dr == 0 else CellSpec(text="", bottom_rule=cell.bottom_rule if dr == rowspan - 1 else False),
+                    "cell": slice_cell,
                     "colspan": colspan,
                     "vmerge": "restart" if (rowspan > 1 and dr == 0) else ("continue" if rowspan > 1 else ""),
                 }
@@ -821,11 +1239,14 @@ def _expand_grid(rows: list[list[CellSpec]], num_cols: int) -> list[list[dict[st
 
     # Fill any unpopulated slots with empty cells
     final_rows: list[list[dict[str, Any]]] = []
-    for r in grid:
+    for r_idx, r in enumerate(grid):
+        is_last_header_row = is_header and (r_idx == total_rows - 1)
         out_row: list[dict[str, Any]] = []
         for slot in r:
             if slot is None:
-                out_row.append({"cell": CellSpec(text=""), "colspan": 1, "vmerge": ""})
+                out_row.append(
+                    {"cell": CellSpec(text="", bottom_rule=is_last_header_row), "colspan": 1, "vmerge": ""}
+                )
             elif not slot.get("covered"):
                 out_row.append(slot)
         final_rows.append(out_row)
@@ -875,22 +1296,22 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
     jc = ET.SubElement(tbl_pr, _w("jc"))
     jc.set(_w("val"), "center")
 
-    # Three-line borders: top & bottom solid, all vertical & internal horizontal = none
+    # Three-line borders in ECMA-376 CT_TblBorders order: top -> left -> bottom -> right -> insideH -> insideV
     borders = ET.SubElement(tbl_pr, _w("tblBorders"))
     top_bottom_sz = _pt_to_eighth_pt(cfg.top_bottom_rule_pt)
-    for side in ("top", "bottom"):
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
         b = ET.SubElement(borders, _w(side))
-        b.set(_w("val"), "single")
-        b.set(_w("sz"), top_bottom_sz)
-        b.set(_w("space"), "0")
-        b.set(_w("color"), "000000")
-    for side in ("left", "right", "insideH", "insideV"):
-        b = ET.SubElement(borders, _w(side))
-        b.set(_w("val"), "none")
+        if side in ("top", "bottom"):
+            b.set(_w("val"), "single")
+            b.set(_w("sz"), top_bottom_sz)
+            b.set(_w("space"), "0")
+            b.set(_w("color"), "000000")
+        else:
+            b.set(_w("val"), "none")
 
-    # Comfortable academic cell padding
+    # Comfortable academic cell padding in ECMA-376 CT_TblCellMar order: top -> left -> bottom -> right
     cell_mar = ET.SubElement(tbl_pr, _w("tblCellMar"))
-    for side, val in (("top", "40"), ("bottom", "40"), ("left", "80"), ("right", "80")):
+    for side, val in (("top", "40"), ("left", "80"), ("bottom", "40"), ("right", "80")):
         m = ET.SubElement(cell_mar, _w(side))
         m.set(_w("w"), val)
         m.set(_w("type"), "dxa")
@@ -923,14 +1344,13 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
                 tc_w.set(_w("w"), str(col_w * colspan))
                 tc_w.set(_w("type"), "dxa")
 
+                # ECMA-376 CT_TcPrInner order: tcW -> gridSpan -> vMerge -> tcBorders -> vAlign
                 if colspan > 1:
                     ET.SubElement(tc_pr, _w("gridSpan")).set(_w("val"), str(colspan))
                 if vmerge == "restart":
                     ET.SubElement(tc_pr, _w("vMerge")).set(_w("val"), "restart")
                 elif vmerge == "continue":
                     ET.SubElement(tc_pr, _w("vMerge"))
-
-                ET.SubElement(tc_pr, _w("vAlign")).set(_w("val"), "center")
 
                 if cell.bottom_rule:
                     tc_borders = ET.SubElement(tc_pr, _w("tcBorders"))
@@ -939,6 +1359,8 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
                     bot.set(_w("sz"), mid_sz)
                     bot.set(_w("space"), "0")
                     bot.set(_w("color"), "000000")
+
+                ET.SubElement(tc_pr, _w("vAlign")).set(_w("val"), "center")
 
                 if is_header:
                     align = cell.align or "center"
@@ -959,8 +1381,8 @@ def build_table_elements(model: TableModel, cfg: TableStyleConfig) -> list[ET.El
                 )
                 col_cursor += colspan
 
-    append_rows(_expand_grid(model.headers, model.num_cols), is_header=True)
-    append_rows(_expand_grid(model.rows, model.num_cols), is_header=False)
+    append_rows(_expand_grid(model.headers, model.num_cols, is_header=True), is_header=True)
+    append_rows(_expand_grid(model.rows, model.num_cols, is_header=False), is_header=False)
     elements.append(tbl)
 
     if cfg.caption_position == "bottom":
@@ -1019,30 +1441,149 @@ def write_new_docx(elements: list[ET.Element], out_path: Path) -> None:
         zf.writestr("word/document.xml", xml_bytes)
 
 
+_XML_TOKEN_RE = re.compile(
+    r"<!--[\s\S]*?-->"
+    r"|<!\[CDATA\[[\s\S]*?\]\]>"
+    r"|<\?[\s\S]*?\?>"
+    r"|</?([A-Za-z_][\w:.-]*)(?:[^\"'>]|\"[^\"]*\"|'[^']*')*>"
+)
+
+
+def _serialize_body_fragments(elements: list[ET.Element], declare_w_ns: bool = False) -> str:
+    """Serialize newly generated body elements + trailing paragraph using the w: prefix."""
+    ET.register_namespace("w", W_NS)
+    items = list(elements) + [ET.Element(_w("p"))]
+    if declare_w_ns:
+        return "".join(ET.tostring(el, encoding="unicode") for el in items)
+    wrapper = ET.Element(_w("_frag"))
+    for el in items:
+        wrapper.append(el)
+    raw = ET.tostring(wrapper, encoding="unicode")
+    start = raw.find(">") + 1
+    end = raw.rfind("<")
+    return raw[start:end]
+
+
+def _inject_fragments_into_document_xml(doc_xml: str, elements: list[ET.Element]) -> str:
+    """Surgically insert serialized OOXML fragments right before the final top-level <w:sectPr>
+    (or </w:body> if absent), leaving the existing <w:document ...> declaration, mc:Ignorable,
+    namespaces, and body XML byte-for-byte untouched.
+    """
+    w_ns_match = re.search(
+        r'xmlns(?::([A-Za-z_][\w.-]*))?\s*=\s*["\']' + re.escape(W_NS) + r'["\']',
+        doc_xml,
+    )
+    w_prefix = w_ns_match.group(1) if w_ns_match is not None else "w"
+    body_tag = f"{w_prefix}:body" if w_prefix else "body"
+    sect_pr_tag = f"{w_prefix}:sectPr" if w_prefix else "sectPr"
+    fragment_xml = _serialize_body_fragments(elements, declare_w_ns=(w_prefix != "w"))
+
+    body_open: re.Match[str] | None = None
+    for m in _XML_TOKEN_RE.finditer(doc_xml):
+        tag = m.group(1)
+        if not tag:
+            continue
+        tok = m.group(0)
+        if not tok.startswith("</") and tag == body_tag:
+            body_open = m
+            break
+
+    if body_open is None:
+        raise ValueError("Invalid .docx: missing w:body element.")
+
+    # Handle empty self-closing <w:body/>
+    if body_open.group(0).endswith("/>"):
+        open_no_slash = body_open.group(0)[:-2].rstrip()
+        return (
+            doc_xml[: body_open.start()]
+            + f"{open_no_slash}>{fragment_xml}</{body_tag}>"
+            + doc_xml[body_open.end() :]
+        )
+
+    depth = 0
+    final_sect_pr_start: int | None = None
+    body_close_start: int | None = None
+    for m in _XML_TOKEN_RE.finditer(doc_xml, body_open.end()):
+        tag = m.group(1)
+        if not tag:
+            continue
+        tok = m.group(0)
+        is_close = tok.startswith("</")
+        is_self_close = tok.endswith("/>")
+        if is_close:
+            if depth == 0 and tag == body_tag:
+                body_close_start = m.start()
+                break
+            depth = max(0, depth - 1)
+        else:
+            if depth == 0 and tag == sect_pr_tag:
+                final_sect_pr_start = m.start()
+            if not is_self_close:
+                depth += 1
+
+    if body_close_start is None:
+        raise ValueError("Invalid .docx: unclosed w:body element.")
+
+    insert_pos = final_sect_pr_start if final_sect_pr_start is not None else body_close_start
+    return doc_xml[:insert_pos] + fragment_xml + doc_xml[insert_pos:]
+
+
 def append_to_existing_docx(elements: list[ET.Element], target_path: Path) -> Path:
     if not target_path.is_file():
         raise FileNotFoundError(f"Target .docx not found: {target_path}")
-    backup_path = target_path.with_suffix(target_path.suffix + ".bak")
-    shutil.copy2(target_path, backup_path)
 
     with zipfile.ZipFile(target_path, "r") as zin:
-        items = {name: zin.read(name) for name in zin.namelist()}
+        entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
 
-    root = ET.fromstring(items["word/document.xml"])
-    body = root.find(_w("body"))
-    if body is None:
-        raise ValueError("Invalid .docx: missing w:body element.")
+    doc_bytes: bytes | None = None
+    for info, data in entries:
+        if info.filename == "word/document.xml":
+            doc_bytes = data
+            break
+    if doc_bytes is None:
+        raise ValueError("Invalid .docx: missing word/document.xml.")
 
-    sect_pr = body.find(_w("sectPr"))
-    insert_idx = list(body).index(sect_pr) if sect_pr is not None else len(list(body))
-    for offset, el in enumerate(elements):
-        body.insert(insert_idx + offset, el)
-    body.insert(insert_idx + len(elements), ET.Element(_w("p")))
+    doc_xml = doc_bytes.decode("utf-8")
+    new_doc_xml = _inject_fragments_into_document_xml(doc_xml, elements)
+    new_doc_bytes = new_doc_xml.encode("utf-8")
 
-    items["word/document.xml"] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    with zipfile.ZipFile(target_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for name, content in items.items():
-            zout.writestr(name, content)
+    # Validate well-formedness & namespace bindings before touching target_path
+    ET.fromstring(new_doc_bytes)
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    backup_path = target_path.with_suffix(target_path.suffix + ".bak")
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as zout:
+            for info, data in entries:
+                out_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                out_info.compress_type = info.compress_type
+                out_info.comment = info.comment
+                out_info.create_system = info.create_system
+                out_info.external_attr = info.external_attr
+                out_info.internal_attr = info.internal_attr
+                payload = new_doc_bytes if info.filename == "word/document.xml" else data
+                zout.writestr(out_info, payload, compress_type=info.compress_type)
+        try:
+            shutil.copymode(target_path, tmp_path)
+        except OSError:
+            pass
+        # Preserve original .bak on repeated --append calls; only create if absent
+        if not backup_path.exists():
+            shutil.copy2(target_path, backup_path)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     return backup_path
 
 
@@ -1084,7 +1625,8 @@ def render_html(model: TableModel, cfg: TableStyleConfig) -> str:
         f"border-top:{cfg.top_bottom_rule_pt}pt solid #000; border-bottom:{cfg.top_bottom_rule_pt}pt solid #000;\">"
     )
     out.append("<thead>")
-    for hrow in model.headers:
+    header_count = len(model.headers)
+    for r_idx, hrow in enumerate(model.headers):
         out.append("<tr>")
         for cell in hrow:
             attrs = []
@@ -1092,22 +1634,31 @@ def render_html(model: TableModel, cfg: TableStyleConfig) -> str:
                 attrs.append(f'colspan="{cell.colspan}"')
             if cell.rowspan > 1:
                 attrs.append(f'rowspan="{cell.rowspan}"')
-            border_b = f"border-bottom:{cfg.mid_rule_pt}pt solid #000;" if cell.bottom_rule else ""
+            eff_rowspan = min(cell.rowspan, header_count - r_idx)
+            has_bottom = cell.bottom_rule or (r_idx + eff_rowspan == header_count)
+            border_b = f"border-bottom:{cfg.mid_rule_pt}pt solid #000;" if has_bottom else ""
             weight = "font-weight:bold;" if cfg.header_bold else ""
             style = f"text-align:{cell.align or 'center'}; padding:3pt 6pt; {weight} {border_b}"
             attr_str = (" " + " ".join(attrs)) if attrs else ""
             out.append(f"<th{attr_str} style=\"{style}\">{_render_html_inline(cell.text)}</th>")
         out.append("</tr>")
     out.append("</thead><tbody>")
+    active_body_rowspans: dict[int, int] = {}
     for r in model.rows:
         out.append("<tr>")
-        for idx, cell in enumerate(r):
+        vcol = 0
+        next_body_rowspans = {c: rem - 1 for c, rem in active_body_rowspans.items() if rem > 1}
+        for cell in r:
+            while vcol in active_body_rowspans:
+                vcol += 1
             attrs = []
             if cell.colspan > 1:
                 attrs.append(f'colspan="{cell.colspan}"')
             if cell.rowspan > 1:
                 attrs.append(f'rowspan="{cell.rowspan}"')
-            align = cell.align or (model.alignments[idx] if idx < len(model.alignments) else "center")
+                for c in range(vcol, vcol + cell.colspan):
+                    next_body_rowspans[c] = cell.rowspan - 1
+            align = cell.align or (model.alignments[vcol] if vcol < len(model.alignments) else "center")
             dec = ""
             if cell.bold:
                 dec += "font-weight:bold;"
@@ -1116,8 +1667,14 @@ def render_html(model: TableModel, cfg: TableStyleConfig) -> str:
             style = f"text-align:{align}; padding:3pt 6pt; {dec}"
             attr_str = (" " + " ".join(attrs)) if attrs else ""
             out.append(f"<td{attr_str} style=\"{style}\">{_render_html_inline(cell.text)}</td>")
+            vcol += cell.colspan
+        active_body_rowspans = next_body_rowspans
         out.append("</tr>")
     out.append("</tbody></table>")
+    if model.caption and cfg.caption_position == "bottom":
+        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:4pt 0;\">{_render_html_inline(model.caption)}</p>")
+    if model.caption_en and cfg.caption_position == "bottom":
+        out.append(f"<p style=\"text-align:center; font-weight:bold; margin:2pt 0 4pt 0;\">{_render_html_inline(model.caption_en)}</p>")
     for note in model.notes:
         out.append(f"<p style=\"text-align:left; font-size:{cfg.note_size_pt}pt; margin:4pt 0;\">{_render_html_inline(note)}</p>")
     out.append("</div>")
@@ -1193,22 +1750,43 @@ def verify_docx(path: Path) -> dict[str, Any]:
     if tables:
         tbl = tables[-1]
         borders = tbl.find(f"{_w('tblPr')}/{_w('tblBorders')}")
+        tbl_borders_ok = False
         if borders is not None:
             top = borders.find(_w("top"))
             bot = borders.find(_w("bottom"))
             left = borders.find(_w("left"))
             right = borders.find(_w("right"))
+            inside_h = borders.find(_w("insideH"))
             inside_v = borders.find(_w("insideV"))
-            three_line_ok = (
+            tbl_borders_ok = (
                 top is not None
                 and top.get(_w("val")) == "single"
                 and bot is not None
                 and bot.get(_w("val")) == "single"
                 and (left is None or left.get(_w("val")) == "none")
                 and (right is None or right.get(_w("val")) == "none")
+                and (inside_h is None or inside_h.get(_w("val")) == "none")
                 and (inside_v is None or inside_v.get(_w("val")) == "none")
             )
-        header_repeat_ok = tbl.find(f".//{_w('tblHeader')}") is not None
+
+        header_rows = [
+            tr
+            for tr in tbl.findall(_w("tr"))
+            if tr.find(f"{_w('trPr')}/{_w('tblHeader')}") is not None
+        ]
+        header_repeat_ok = bool(header_rows)
+
+        header_mid_rule_ok = False
+        if header_rows:
+            last_header_tcs = header_rows[-1].findall(_w("tc"))
+            if last_header_tcs:
+                header_mid_rule_ok = all(
+                    (b := tc.find(f"{_w('tcPr')}/{_w('tcBorders')}/{_w('bottom')}")) is not None
+                    and b.get(_w("val")) == "single"
+                    for tc in last_header_tcs
+                )
+
+        three_line_ok = tbl_borders_ok and header_mid_rule_ok
         rfonts = tbl.findall(f".//{_w('rFonts')}")
         fonts_ok = any(rf.get(_w("ascii")) and rf.get(_w("eastAsia")) for rf in rfonts)
 
@@ -1223,22 +1801,128 @@ def verify_docx(path: Path) -> dict[str, Any]:
     }
 
 
-def copy_to_clipboard(text: str) -> bool:
+def build_cf_html(html_str: str) -> str:
+    """Wrap an HTML fragment in a valid Windows CF_HTML clipboard payload with exact UTF-8 byte offsets."""
+    prefix = '<html>\r\n<head><meta charset="utf-8"></head>\r\n<body>\r\n<!--StartFragment-->'
+    suffix = "<!--EndFragment-->\r\n</body>\r\n</html>"
+    header_template = (
+        "Version:0.9\r\n"
+        "StartHTML:{start_html:010d}\r\n"
+        "EndHTML:{end_html:010d}\r\n"
+        "StartFragment:{start_fragment:010d}\r\n"
+        "EndFragment:{end_fragment:010d}\r\n"
+    )
+    dummy_header = header_template.format(
+        start_html=0, end_html=0, start_fragment=0, end_fragment=0
+    )
+    header_bytes = len(dummy_header.encode("utf-8"))
+    prefix_bytes = len(prefix.encode("utf-8"))
+    frag_bytes = len(html_str.encode("utf-8"))
+    suffix_bytes = len(suffix.encode("utf-8"))
+
+    start_html = header_bytes
+    start_fragment = header_bytes + prefix_bytes
+    end_fragment = start_fragment + frag_bytes
+    end_html = end_fragment + suffix_bytes
+
+    header = header_template.format(
+        start_html=start_html,
+        end_html=end_html,
+        start_fragment=start_fragment,
+        end_fragment=end_fragment,
+    )
+    return f"{header}{prefix}{html_str}{suffix}"
+
+
+def copy_to_clipboard(text: str, is_html: bool = False) -> bool:
     os_name = platform.system()
     try:
         if os_name == "Darwin":
+            if is_html:
+                html_doc = (
+                    text
+                    if "<html" in text.lower()
+                    else f'<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>{text}</body></html>'
+                )
+                html_hex = html_doc.encode("utf-8").hex().upper()
+                text_hex = text.encode("utf-8").hex().upper()
+                script = (
+                    f"set the clipboard to {{«class HTML»:«data HTML{html_hex}», "
+                    f"«class utf8»:«data utf8{text_hex}»}}\n"
+                )
+                try:
+                    subprocess.run(
+                        ["osascript", "-"],
+                        input=script.encode("utf-8"),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=True,
+                    )
+                    return True
+                except Exception:
+                    pass
             subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
             return True
         if os_name == "Windows":
+            if is_html:
+                cf_html = build_cf_html(text)
+                ps_script = (
+                    "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; "
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "$h=[Console]::In.ReadToEnd(); "
+                    "$d=New-Object System.Windows.Forms.DataObject; "
+                    "$d.SetText($h,[System.Windows.Forms.TextDataFormat]::Html); "
+                    "$m=[regex]::Match($h,'<!--StartFragment-->([\\s\\S]*?)<!--EndFragment-->'); "
+                    "$d.SetText($(if($m.Success){$m.Groups[1].Value}else{$h}),[System.Windows.Forms.TextDataFormat]::UnicodeText); "
+                    "[System.Windows.Forms.Clipboard]::SetDataObject($d,$true)"
+                )
+                try:
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                        input=cf_html.encode("utf-8"),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=True,
+                    )
+                    return True
+                except Exception:
+                    pass
             subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                ],
                 input=text.encode("utf-8"),
                 check=True,
             )
             return True
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        linux_cmds = (
+            (
+                ["wl-copy", "--type", "text/html"],
+                ["xclip", "-selection", "clipboard", "-t", "text/html"],
+                ["xsel", "--clipboard", "--input"],
+            )
+            if is_html
+            else (
+                ["wl-copy"],
+                ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"],
+            )
+        )
+        for cmd in linux_cmds:
             if shutil.which(cmd[0]):
-                subprocess.run(cmd, input=text.encode("utf-8"), check=True)
+                subprocess.run(
+                    cmd,
+                    input=text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=True,
+                )
                 return True
     except Exception:
         return False
@@ -1278,7 +1962,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.file:
-        raw_text = Path(args.file).read_text(encoding="utf-8")
+        raw_text = Path(args.file).read_text(encoding="utf-8-sig")
         in_type = args.input_type
         if in_type == "auto":
             ext = Path(args.file).suffix.lower()
@@ -1334,7 +2018,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         Path(args.output).write_text(rendered, encoding="utf-8")
     if args.clipboard:
-        ok = copy_to_clipboard(rendered)
+        ok = copy_to_clipboard(rendered, is_html=(args.format == "html"))
         if not ok:
             print("[WARN] Clipboard copy unavailable on this environment.", file=sys.stderr)
     if not args.output:
