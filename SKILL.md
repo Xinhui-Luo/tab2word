@@ -1,14 +1,9 @@
 ---
 name: tab2word
 description: >-
-  Convert academic paper tables from screenshots, LaTeX booktabs/tabular code,
-  Markdown, CSV/TSV, or uploaded papers (by table number, e.g. "Table 2", "表 1-3")
-  into Microsoft Word / WPS native three-line tables (.docx) with zero external
-  dependencies, Times New Roman + SimSun (宋体) 10.5pt (五号), repeating header rows,
-  colspan/rowspan merging, best/second-best auto-highlighting, and native
-  --journal preset integration (IEEE T-RO, TAC, AIAA JGCD, 航空学报, 自动化学报, etc.).
-  Use when the user asks to transcribe, format, or convert tables into Word
-  academic three-line tables.
+  Convert paper tables from screenshots, LaTeX booktabs, Markdown, CSV/TSV, or uploaded
+  papers (e.g. Table 2) into zero-dependency Word/WPS three-line tables (.docx, HTML, LaTeX)
+  with colspan/rowspan, best-value highlights, and --journal presets (论文三线表转 Word).
 ---
 
 # tab2word：论文表格转 Word 标准学术三线表
@@ -91,7 +86,8 @@ description: >-
    ```
    - **常用 CLI 参数速查**：`--file`、`--input-type {auto,json,markdown,csv,tsv,latex}`、`--format {docx,html,latex}`、`-o/--output`、`--append`、`--clipboard`（用于 `html`/`latex`）、`--journal`、`--span {single,double}`、`--size`（如 `五号`/`小五`/`9`/`10.5`）、`--font-en`、`--font-zh`、`--caption`、`--caption-en`、`--note`（可重复）、`--auto-highlight {none,max,min,header-arrow}`。
    - **环境变量**：如需指定自定义位置的 `journal-presets` 仓库，可设置 `JOURNAL_PRESETS_DIR=/path/to/journal-presets`。
-3. **校验与交付**：
+3. **校验、自主执行边界与交付**：
+   - **已授权任务直通跑完（适配 GPT-6.3 / 现代推理模型）**：用户已提供截图、表格文本/文件或论文路径与表号时，直接串联 `extract_paper_tab.py` → `tab2word.py` 完成生成与 OOXML 校验（单线程常规推理即可，勿派子智能体），**不在中途停下请示计划**；仅在数字模糊 `[存疑]` 或可能覆盖未指定原稿时再征询确认。用户当轮显式指定的格式/字号/对齐方式优先于默认值。
    - `docx` 模式必须检查返回的 `"status": "PASS"`、`three_line_ok: true`、`header_repeat_ok: true`、`fonts_ok: true`、`leaked_latex: []`；若出现 `FAIL` 必须修正后重跑直到 `PASS`。
    - 交付时给出：最终 `.docx` 路径、干净的 Markdown 预览以便核对数值，以及任何 `[存疑]` 提示。
 

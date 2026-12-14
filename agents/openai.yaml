@@ -1,0 +1,8 @@
+interface:
+  display_name: "tab2word (论文表格转 Word 三线表)"
+  short_description: "零依赖将论文截图/LaTeX/CSV/Markdown 表格转为 Word 原生标准学术三线表"
+  brand_color: "#0D9488"
+  default_prompt: "Use $tab2word to convert paper tables from a screenshot, LaTeX, CSV, or PDF table numbers into Word three-line tables (.docx)."
+
+policy:
+  allow_implicit_invocation: true
